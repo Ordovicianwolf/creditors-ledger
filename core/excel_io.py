@@ -1,0 +1,118 @@
+"""Excel in and out.
+
+Import works with exports that have title rows on top (Tally puts company name, report
+name and period above the real header). We scan the first rows for the one that contains
+every required column, using the aliases in the JSON column map. To support a new export
+layout, add its header text to config/column_map.json. No code change needed.
+"""
+import json
+import re
+from datetime import date, datetime
+from pathlib import Path
+
+import pandas as pd
+
+
+class MappingError(Exception):
+    pass
+
+
+def load_map(path: Path) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _norm(s) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+def read_mapped(path, fields: dict, scan_rows: int = 30) -> pd.DataFrame:
+    """fields = {"creditor": {"aliases": [...], "required": true}, ...}
+    Returns a DataFrame with exactly the canonical field names as columns, plus 'excel_row'."""
+    raw = pd.read_excel(path, header=None, dtype=object)
+    wanted = {f: {_norm(a) for a in spec["aliases"]} for f, spec in fields.items()}
+    required = [f for f, spec in fields.items() if spec.get("required", True)]
+
+    for r in range(min(scan_rows, len(raw))):
+        cells = [_norm(c) for c in raw.iloc[r].tolist()]
+        found = {}
+        for f, names in wanted.items():
+            for ci, c in enumerate(cells):
+                if c and c in names and ci not in found.values():
+                    found[f] = ci
+                    break
+        if all(f in found for f in required):
+            body = raw.iloc[r + 1:]
+            out = pd.DataFrame({f: body.iloc[:, ci].values for f, ci in found.items()})
+            for f in fields:
+                if f not in out:
+                    out[f] = None
+            out["excel_row"] = [i + 1 for i in body.index]  # 1-based like Excel
+            return out.reset_index(drop=True)
+
+    need = ", ".join(f"{f} (one of: {', '.join(fields[f]['aliases'])})" for f in required)
+    raise MappingError(f"Could not find a header row with: {need}. "
+                       f"Add your column names to config/column_map.json.")
+
+
+def parse_amount(v):
+    """'12,500.00 Cr' / '(1,000)' / 1500 -> float. Returns None for blanks/text."""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    if isinstance(v, (int, float)):
+        return abs(float(v))
+    s = str(v).strip()
+    if not s:
+        return None
+    s = re.sub(r"\b(cr|dr)\.?$", "", s, flags=re.I).strip()
+    s = s.replace(",", "").replace("(", "").replace(")", "").replace("-", "")
+    try:
+        return abs(float(s))
+    except ValueError:
+        return None
+
+
+def parse_date(v):
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    s = str(v).strip()
+    for fmt in ("%d-%b-%y", "%d-%b-%Y", "%d/%m/%Y", "%d/%m/%y", "%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    try:
+        return pd.to_datetime(s, dayfirst=True).date()
+    except (ValueError, TypeError):
+        return None
+
+
+def export(path, sheets: dict, title: str = "") -> Path:
+    """sheets = {"Sheet name": DataFrame}. Bold header, frozen header row, sized columns,
+    number format on numeric columns."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    path = Path(path)
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        for name, df in sheets.items():
+            start = 2 if title else 0
+            df.to_excel(xw, sheet_name=name[:31], index=False, startrow=start)
+            ws = xw.sheets[name[:31]]
+            if title:
+                ws.cell(row=1, column=1, value=title).font = Font(bold=True, size=13)
+            hdr = start + 1
+            for c in ws[hdr]:
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", fgColor="142A50")
+                c.alignment = Alignment(vertical="center")
+            ws.freeze_panes = ws.cell(row=hdr + 1, column=1)
+            for i, col in enumerate(df.columns, start=1):
+                width = max([len(str(col))] + [len(str(v)) for v in df[col].head(500)]) + 2
+                ws.column_dimensions[ws.cell(row=hdr, column=i).column_letter].width = min(width, 45)
+                if pd.api.types.is_numeric_dtype(df[col]):
+                    for row in ws.iter_rows(min_row=hdr + 1, min_col=i, max_col=i):
+                        row[0].number_format = "#,##0.00;(#,##0.00)"
+    return path

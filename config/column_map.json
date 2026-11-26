@@ -1,0 +1,15 @@
+{
+  "_help": "Header names the importer accepts for each field. Matching ignores case, spaces and punctuation. Add your own export's header text to the list; title rows above the header are skipped automatically.",
+  "invoices": {
+    "creditor":   {"aliases": ["Party's Name", "Party Name", "Ledger Name", "Creditor", "Supplier", "Vendor"]},
+    "invoice_no": {"aliases": ["Ref. No.", "Ref No", "Bill No", "Invoice No", "Invoice Number", "Bill Ref"]},
+    "date":       {"aliases": ["Date", "Bill Date", "Invoice Date"]},
+    "amount":     {"aliases": ["Pending Amount", "Pending Amt", "Opening Amount", "Outstanding", "Amount", "Balance"]}
+  },
+  "payments": {
+    "creditor":   {"aliases": ["Particulars", "Party's Name", "Party Name", "Ledger Name", "Creditor", "Supplier", "Payee"]},
+    "date":       {"aliases": ["Date", "Payment Date", "Voucher Date"]},
+    "amount":     {"aliases": ["Debit Amount", "Debit", "Amount", "Paid Amount"]},
+    "reference":  {"aliases": ["Vch No.", "Voucher No", "Reference", "Ref", "Cheque No", "Instrument No"], "required": false}
+  }
+}

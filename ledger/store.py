@@ -1,0 +1,333 @@
+"""Creditors side-ledger: all the accounting rules live here, UI-free so they can be tested.
+
+Money is stored as integer cents so allocations always add up exactly.
+Balance sign: positive = we owe the creditor. Payments not yet tied to an invoice sit in
+the Unallocated bucket (this is what Tally silently turns into 'advances').
+"""
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+from core import db as cdb
+from core.excel_io import parse_amount, parse_date, read_mapped
+
+MIGRATIONS = [
+    """
+    CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE creditors(
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE);
+    CREATE TABLE imports(
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, filename TEXT, at TEXT NOT NULL,
+        added INTEGER, skipped INTEGER);
+    CREATE TABLE invoices(
+        id INTEGER PRIMARY KEY,
+        creditor_id INTEGER NOT NULL REFERENCES creditors(id),
+        inv_no TEXT NOT NULL, inv_date TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount > 0),
+        kind TEXT NOT NULL DEFAULT 'opening', import_id INTEGER REFERENCES imports(id),
+        UNIQUE(creditor_id, inv_no));
+    CREATE TABLE payments(
+        id INTEGER PRIMARY KEY,
+        creditor_id INTEGER NOT NULL REFERENCES creditors(id),
+        pay_date TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount > 0), reference TEXT NOT NULL DEFAULT '',
+        import_id INTEGER REFERENCES imports(id),
+        UNIQUE(creditor_id, pay_date, amount, reference));
+    CREATE TABLE allocations(
+        id INTEGER PRIMARY KEY,
+        payment_id INTEGER NOT NULL REFERENCES payments(id) ON DELETE CASCADE,
+        invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        amount INTEGER NOT NULL CHECK(amount > 0), at TEXT NOT NULL);
+    CREATE INDEX ix_alloc_pay ON allocations(payment_id);
+    CREATE INDEX ix_alloc_inv ON allocations(invoice_id);
+    """,
+]
+
+AGE_BUCKETS = [(0, 30, "0-30"), (31, 60, "31-60"), (61, 90, "61-90"),
+               (91, 180, "91-180"), (181, 365, "181-365"), (366, 10**6, "Over 1 yr")]
+
+
+def c2m(cents):  # cents -> money float
+    return round((cents or 0) / 100, 2)
+
+
+def m2c(money):
+    return int(round(float(money) * 100))
+
+
+def _key(name):
+    return " ".join(str(name).lower().split())
+
+
+@dataclass
+class ImportResult:
+    added: int = 0
+    skipped: list = field(default_factory=list)  # (excel_row, reason)
+
+    def summary(self, what):
+        s = f"{self.added} {what} imported"
+        if self.skipped:
+            s += f", {len(self.skipped)} rows skipped"
+        return s
+
+
+class Ledger:
+    def __init__(self, db_path, column_map):
+        self.con = cdb.connect(db_path)
+        cdb.migrate(self.con, MIGRATIONS)
+        self.map = column_map
+
+    # ---------- settings ----------
+    def get(self, key, default=None):
+        r = self.con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return r[0] if r else default
+
+    def set(self, key, value):
+        with self.con:
+            self.con.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, str(value)))
+
+    @property
+    def cutoff(self):
+        v = self.get("cutoff")
+        return date.fromisoformat(v) if v else None
+
+    # ---------- creditors ----------
+    def creditor_id(self, name, create=True):
+        k = _key(name)
+        r = self.con.execute("SELECT id FROM creditors WHERE key=?", (k,)).fetchone()
+        if r:
+            return r[0]
+        if not create:
+            return None
+        return self.con.execute("INSERT INTO creditors(name,key) VALUES(?,?)",
+                                (" ".join(str(name).split()), k)).lastrowid
+
+    def creditors(self):
+        return [dict(r) for r in self.con.execute("SELECT id, name FROM creditors ORDER BY name")]
+
+    # ---------- imports ----------
+    def _new_import(self, kind, path):
+        return self.con.execute("INSERT INTO imports(kind, filename, at) VALUES(?,?,?)",
+                                (kind, str(path), datetime.now().isoformat(timespec="seconds"))).lastrowid
+
+    def import_invoices(self, path, cutoff: date) -> ImportResult:
+        """Outstanding invoices as at the cut-off become opening balances."""
+        df = read_mapped(path, self.map["invoices"])
+        res = ImportResult()
+        with self.con:
+            self.set("cutoff", cutoff.isoformat())
+            imp = self._new_import("invoices", path)
+            for r in df.to_dict("records"):
+                row = r["excel_row"]
+                name = r["creditor"]
+                if name is None or str(name).strip() == "" or str(name).lower() in ("nan", "grand total", "total"):
+                    continue  # blank / Tally total lines: not worth reporting
+                d, amt, no = parse_date(r["date"]), parse_amount(r["amount"]), r["invoice_no"]
+                if d is None:
+                    res.skipped.append((row, "date not readable")); continue
+                if not amt:
+                    res.skipped.append((row, "amount missing or zero")); continue
+                if no is None or str(no).strip() in ("", "nan"):
+                    res.skipped.append((row, "invoice number missing")); continue
+                no = str(no).strip()
+                if no.endswith(".0"):
+                    no = no[:-2]
+                cid = self.creditor_id(name)
+                kind = "opening" if d <= cutoff else "bill"
+                try:
+                    self.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind,import_id)"
+                                     " VALUES(?,?,?,?,?,?)", (cid, no, d.isoformat(), m2c(amt), kind, imp))
+                    res.added += 1
+                except Exception:
+                    res.skipped.append((row, f"invoice {no} already loaded for {name}"))
+            self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
+        return res
+
+    def import_payments(self, path) -> ImportResult:
+        df = read_mapped(path, self.map["payments"])
+        cut = self.cutoff
+        res = ImportResult()
+        with self.con:
+            imp = self._new_import("payments", path)
+            for r in df.to_dict("records"):
+                row, name = r["excel_row"], r["creditor"]
+                if name is None or str(name).strip() == "" or str(name).lower() in ("nan", "grand total", "total"):
+                    continue
+                d, amt = parse_date(r["date"]), parse_amount(r["amount"])
+                ref = "" if r.get("reference") is None or str(r.get("reference")) == "nan" else str(r["reference"]).strip()
+                if ref.endswith(".0"):
+                    ref = ref[:-2]
+                if d is None:
+                    res.skipped.append((row, "date not readable")); continue
+                if not amt:
+                    res.skipped.append((row, "amount missing or zero")); continue
+                if cut and d <= cut:
+                    res.skipped.append((row, f"dated on/before cut-off {cut:%d-%b-%Y} (already in opening balances)")); continue
+                cid = self.creditor_id(name)
+                try:
+                    self.con.execute("INSERT INTO payments(creditor_id,pay_date,amount,reference,import_id)"
+                                     " VALUES(?,?,?,?,?)", (cid, d.isoformat(), m2c(amt), ref, imp))
+                    res.added += 1
+                except Exception:
+                    res.skipped.append((row, f"duplicate payment {ref or ''} {d:%d-%b-%Y} for {name}"))
+            self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
+        return res
+
+    # ---------- reading ----------
+    _INV = """SELECT i.id, i.creditor_id, c.name AS creditor, i.inv_no, i.inv_date, i.amount, i.kind,
+                     i.amount - COALESCE((SELECT SUM(a.amount) FROM allocations a WHERE a.invoice_id=i.id),0) AS outstanding
+              FROM invoices i JOIN creditors c ON c.id=i.creditor_id"""
+    _PAY = """SELECT p.id, p.creditor_id, c.name AS creditor, p.pay_date, p.amount, p.reference,
+                     p.amount - COALESCE((SELECT SUM(a.amount) FROM allocations a WHERE a.payment_id=p.id),0) AS unallocated
+              FROM payments p JOIN creditors c ON c.id=p.creditor_id"""
+
+    def invoices(self, creditor_id=None, open_only=False):
+        sql = f"SELECT * FROM ({self._INV}) WHERE 1=1"
+        args = []
+        if creditor_id:
+            sql += " AND creditor_id=?"; args.append(creditor_id)
+        if open_only:
+            sql += " AND outstanding > 0"
+        return [dict(r) for r in self.con.execute(sql + " ORDER BY inv_date, inv_no", args)]
+
+    def payments(self, creditor_id=None, unallocated_only=False):
+        sql = f"SELECT * FROM ({self._PAY}) WHERE 1=1"
+        args = []
+        if creditor_id:
+            sql += " AND creditor_id=?"; args.append(creditor_id)
+        if unallocated_only:
+            sql += " AND unallocated > 0"
+        return [dict(r) for r in self.con.execute(sql + " ORDER BY pay_date, id", args)]
+
+    def payment(self, pid):
+        return dict(self.con.execute(f"SELECT * FROM ({self._PAY}) WHERE id=?", (pid,)).fetchone())
+
+    def allocations(self, payment_id=None, invoice_id=None):
+        sql = """SELECT a.id, a.payment_id, a.invoice_id, a.amount, a.at, i.inv_no, i.inv_date, p.pay_date, p.reference
+                 FROM allocations a JOIN invoices i ON i.id=a.invoice_id JOIN payments p ON p.id=a.payment_id WHERE 1=1"""
+        args = []
+        if payment_id:
+            sql += " AND a.payment_id=?"; args.append(payment_id)
+        if invoice_id:
+            sql += " AND a.invoice_id=?"; args.append(invoice_id)
+        return [dict(r) for r in self.con.execute(sql + " ORDER BY i.inv_date", args)]
+
+    def summary(self):
+        """One row per creditor (cents)."""
+        rows = self.con.execute(f"""
+            SELECT c.id, c.name,
+              COALESCE((SELECT SUM(outstanding) FROM ({self._INV}) x WHERE x.creditor_id=c.id),0) AS invoices_due,
+              COALESCE((SELECT COUNT(*) FROM ({self._INV}) x WHERE x.creditor_id=c.id AND outstanding>0),0) AS open_count,
+              COALESCE((SELECT SUM(unallocated) FROM ({self._PAY}) y WHERE y.creditor_id=c.id),0) AS unallocated
+            FROM creditors c ORDER BY c.name""")
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["balance"] = d["invoices_due"] - d["unallocated"]
+            out.append(d)
+        return out
+
+    # ---------- allocation ----------
+    def fifo_suggestion(self, payment_id):
+        """Oldest invoice first until the payment's unallocated amount is used up."""
+        p = self.payment(payment_id)
+        left = p["unallocated"]
+        plan = []
+        for inv in self.invoices(p["creditor_id"], open_only=True):
+            if left <= 0:
+                break
+            take = min(left, inv["outstanding"])
+            plan.append((inv["id"], take))
+            left -= take
+        return plan
+
+    def allocate(self, payment_id, plan):
+        """plan = [(invoice_id, cents)]. All-or-nothing; validates every line."""
+        p = self.payment(payment_id)
+        plan = [(i, int(a)) for i, a in plan if int(a) > 0]
+        total = sum(a for _, a in plan)
+        if total > p["unallocated"]:
+            raise ValueError(f"Allocating {c2m(total):,.2f} but only {c2m(p['unallocated']):,.2f} of the payment is unallocated.")
+        open_inv = {i["id"]: i for i in self.invoices(p["creditor_id"])}
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.con:
+            for inv_id, amt in plan:
+                inv = open_inv.get(inv_id)
+                if inv is None:
+                    raise ValueError("Invoice belongs to a different creditor.")
+                if amt > inv["outstanding"]:
+                    raise ValueError(f"Invoice {inv['inv_no']} only has {c2m(inv['outstanding']):,.2f} outstanding.")
+                self.con.execute("INSERT INTO allocations(payment_id,invoice_id,amount,at) VALUES(?,?,?,?)",
+                                 (payment_id, inv_id, amt, now))
+        return total
+
+    def unallocate(self, payment_id):
+        with self.con:
+            return self.con.execute("DELETE FROM allocations WHERE payment_id=?", (payment_id,)).rowcount
+
+    def auto_allocate_all(self, creditor_id=None):
+        """FIFO every unallocated payment (oldest payment first). Returns cents allocated."""
+        total = 0
+        for p in self.payments(creditor_id, unallocated_only=True):
+            plan = self.fifo_suggestion(p["id"])
+            if plan:
+                total += self.allocate(p["id"], plan)
+        return total
+
+    # ---------- reports ----------
+    def statement(self, creditor_id):
+        """Chronological lines with running balance (positive = we owe)."""
+        lines = []
+        for i in self.invoices(creditor_id):
+            lines.append({"date": i["inv_date"], "type": "Opening invoice" if i["kind"] == "opening" else "Bill",
+                          "ref": i["inv_no"], "credit": i["amount"], "debit": 0,
+                          "note": "Paid" if i["outstanding"] == 0 else
+                                  (f"Part paid, {c2m(i['outstanding']):,.2f} due" if i["outstanding"] < i["amount"] else "Unpaid"),
+                          "_tag": "muted" if i["outstanding"] == 0 else None, "_o": 0})
+        for p in self.payments(creditor_id):
+            allocs = self.allocations(payment_id=p["id"])
+            note = ", ".join(a["inv_no"] for a in allocs) if allocs else ""
+            if p["unallocated"] > 0:
+                note = (note + "; " if note else "") + f"UNALLOCATED {c2m(p['unallocated']):,.2f}"
+            lines.append({"date": p["pay_date"], "type": "Payment", "ref": p["reference"], "credit": 0,
+                          "debit": p["amount"], "note": note,
+                          "_tag": "warn" if p["unallocated"] > 0 else None, "_o": 1})
+        lines.sort(key=lambda x: (x["date"], x["_o"]))
+        bal = 0
+        for ln in lines:
+            bal += ln["credit"] - ln["debit"]
+            ln["balance"] = bal
+        return lines
+
+    def ageing(self, as_at: date):
+        """Outstanding per creditor by invoice age, as at a date. Only payments dated on or
+        before as_at count, so you can re-run it for any past month-end."""
+        asat = as_at.isoformat()
+        inv = self.con.execute("""
+            SELECT i.creditor_id, i.inv_date,
+                   i.amount - COALESCE((SELECT SUM(a.amount) FROM allocations a JOIN payments p ON p.id=a.payment_id
+                                        WHERE a.invoice_id=i.id AND p.pay_date<=?),0) AS due
+            FROM invoices i WHERE i.inv_date<=?""", (asat, asat)).fetchall()
+        unal = dict(self.con.execute("""
+            SELECT p.creditor_id, SUM(p.amount - COALESCE((SELECT SUM(a.amount) FROM allocations a WHERE a.payment_id=p.id),0))
+            FROM payments p WHERE p.pay_date<=? GROUP BY p.creditor_id""", (asat,)).fetchall())
+        names = {c["id"]: c["name"] for c in self.creditors()}
+        rows = {cid: {"creditor": n, **{b[2]: 0 for b in AGE_BUCKETS}} for cid, n in names.items()}
+        for cid, d, due in inv:
+            if due <= 0:
+                continue
+            days = (as_at - date.fromisoformat(d)).days
+            for lo, hi, label in AGE_BUCKETS:
+                if lo <= days <= hi:
+                    rows[cid][label] += due
+                    break
+        out = []
+        for cid, r in rows.items():
+            r["invoices"] = sum(r[b[2]] for b in AGE_BUCKETS)
+            r["unallocated"] = unal.get(cid, 0) or 0
+            r["net"] = r["invoices"] - r["unallocated"]
+            if r["invoices"] or r["unallocated"]:
+                out.append(r)
+        return sorted(out, key=lambda r: -r["net"])
+
+    def reset(self):
+        with self.con:
+            for t in ("allocations", "payments", "invoices", "imports", "creditors", "settings"):
+                self.con.execute(f"DELETE FROM {t}")

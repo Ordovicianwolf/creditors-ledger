@@ -1,0 +1,12 @@
+# data never travels between PCs
+data/
+*.db
+*.db-wal
+*.db-shm
+# build output
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+.venv/

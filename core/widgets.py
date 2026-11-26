@@ -1,0 +1,159 @@
+"""Reusable UI pieces in the navy theme."""
+import tkinter as tk
+from tkinter import ttk
+
+import customtkinter as ctk
+
+from . import theme as T
+
+
+def style_treeview(root):
+    s = ttk.Style(root)
+    s.theme_use("clam")
+    s.configure("Navy.Treeview", background=T.NAVY_CARD, fieldbackground=T.NAVY_CARD,
+                foreground=T.TEXT, rowheight=28, borderwidth=0, font=(T.FONT, 10))
+    s.configure("Navy.Treeview.Heading", background=T.NAVY_SIDE, foreground=T.MUTED,
+                relief="flat", font=(T.FONT, 10, "bold"), padding=(8, 6))
+    s.map("Navy.Treeview.Heading", background=[("active", T.NAVY_CARD_2)])
+    s.map("Navy.Treeview", background=[("selected", T.ACCENT)], foreground=[("selected", "#ffffff")])
+    s.layout("Navy.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+
+
+class DataTable(ctk.CTkFrame):
+    """Treeview with columns spec [(key, heading, width, 'w'|'e')]. Numbers right-aligned.
+    Click a heading to sort. rows: list of dicts; each row may carry '_tag' (good/warn/bad/muted/bold)."""
+
+    def __init__(self, master, columns, height=12, on_select=None, selectmode="browse", **kw):
+        super().__init__(master, fg_color=T.NAVY_CARD, corner_radius=12, **kw)
+        self.columns = columns
+        self.tree = ttk.Treeview(self, columns=[c[0] for c in columns], show="headings",
+                                 style="Navy.Treeview", height=height, selectmode=selectmode)
+        for key, head, width, anchor in columns:
+            self.tree.heading(key, text=head, anchor=anchor, command=lambda k=key: self._sort(k))
+            self.tree.column(key, width=width, minwidth=width, anchor=anchor, stretch=anchor == "w")
+        sb = ctk.CTkScrollbar(self, orientation="vertical", command=self.tree.yview,
+                              button_color=T.EDGE, button_hover_color=T.ACCENT)
+        xb = ctk.CTkScrollbar(self, orientation="horizontal", command=self.tree.xview,
+                              button_color=T.EDGE, button_hover_color=T.ACCENT, height=12)
+        self.tree.configure(yscrollcommand=sb.set, xscrollcommand=xb.set)
+        self.grid_rowconfigure(0, weight=1); self.grid_columnconfigure(0, weight=1)
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=(8, 0))
+        sb.grid(row=0, column=1, sticky="ns", padx=(2, 4), pady=8)
+        xb.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
+        for tag, colour in (("good", T.GOOD), ("warn", T.WARN), ("bad", T.BAD), ("muted", T.MUTED)):
+            self.tree.tag_configure(tag, foreground=colour)
+        self.tree.tag_configure("bold", font=(T.FONT, 10, "bold"))
+        self.tree.tag_configure("alt", background="#17305b")
+        self._rows, self._sort_desc = [], {}
+        if on_select:
+            self.tree.bind("<<TreeviewSelect>>", lambda e: on_select(self.selected()))
+
+    def load(self, rows):
+        self._rows = rows
+        self.tree.delete(*self.tree.get_children())
+        for i, r in enumerate(rows):
+            vals = [self._fmt(r.get(c[0]), c[3]) for c in self.columns]
+            tags = [t for t in (r.get("_tag"),) if t] + (["alt"] if i % 2 else [])
+            self.tree.insert("", "end", iid=str(i), values=vals, tags=tags)
+
+    @staticmethod
+    def _fmt(v, anchor):
+        if isinstance(v, float) and anchor == "e":
+            return T.money(v)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return f"{v:,}"
+        return "" if v is None else str(v)
+
+    def selected(self):
+        return [self._rows[int(i)] for i in self.tree.selection()]
+
+    def _sort(self, key):
+        desc = not self._sort_desc.get(key, False)
+        self._sort_desc[key] = desc
+        keyed = sorted(self._rows, key=lambda r: (r.get(key) is None, r.get(key) if not isinstance(r.get(key), str) else r.get(key).lower()), reverse=desc)
+        self.load(keyed)
+
+
+class Kpi(ctk.CTkFrame):
+    def __init__(self, master, label, value="", colour=None, **kw):
+        super().__init__(master, fg_color=T.NAVY_CARD, corner_radius=14, border_width=1, border_color=T.EDGE, **kw)
+        ctk.CTkLabel(self, text=label.upper(), text_color=T.MUTED, font=T.font(11, "bold")).pack(anchor="w", padx=16, pady=(12, 0))
+        self.val = ctk.CTkLabel(self, text=value, text_color=colour or T.TEXT, font=T.font(22, "bold"))
+        self.val.pack(anchor="w", padx=16, pady=(0, 12))
+
+    def set(self, value, colour=None):
+        self.val.configure(text=value)
+        if colour:
+            self.val.configure(text_color=colour)
+
+
+def button(master, text, command, primary=True, **kw):
+    return ctk.CTkButton(master, text=text, command=command, corner_radius=10, height=34,
+                         font=T.font(12, "bold"),
+                         fg_color=T.ACCENT if primary else T.NAVY_CARD_2,
+                         hover_color=T.ACCENT_HOVER if primary else T.EDGE,
+                         border_width=0 if primary else 1, border_color=T.EDGE, **kw)
+
+
+def toast(root, text, kind="good", ms=3500):
+    colour = {"good": T.GOOD, "warn": T.WARN, "bad": T.BAD}[kind]
+    f = ctk.CTkFrame(root, fg_color=T.NAVY_CARD_2, corner_radius=10, border_width=1, border_color=colour)
+    ctk.CTkLabel(f, text=text, text_color=T.TEXT, font=T.font(12), wraplength=520, justify="left").pack(padx=16, pady=10)
+    f.place(relx=0.99, rely=0.98, anchor="se")
+    root.after(ms, f.destroy)
+
+
+class AppShell(ctk.CTk):
+    """Window with a left sidebar. Register pages with add_page(name, icon, factory);
+    factory(parent, app) returns a frame with an optional refresh() method."""
+
+    def __init__(self, title, subtitle="", size="1280x800"):
+        T.apply()
+        super().__init__(fg_color=T.NAVY_BG)
+        self.title(title)
+        self.geometry(size)
+        self.minsize(1000, 640)
+        style_treeview(self)
+
+        self.side = ctk.CTkFrame(self, fg_color=T.NAVY_SIDE, corner_radius=0, width=220)
+        self.side.pack(side="left", fill="y")
+        self.side.pack_propagate(False)
+        brand = ctk.CTkFrame(self.side, fg_color="transparent")
+        brand.pack(fill="x", padx=18, pady=(22, 18))
+        ctk.CTkLabel(brand, text=title, font=T.font(17, "bold"), text_color=T.TEXT,
+                     wraplength=180, justify="left").pack(anchor="w")
+        if subtitle:
+            ctk.CTkLabel(brand, text=subtitle, font=T.font(11), text_color=T.MUTED).pack(anchor="w")
+
+        self.body = ctk.CTkFrame(self, fg_color=T.NAVY_BG, corner_radius=0)
+        self.body.pack(side="left", fill="both", expand=True)
+        self.pages, self.navbtns, self.current = {}, {}, None
+        self.footer = ctk.CTkLabel(self.side, text="", font=T.font(10), text_color=T.MUTED, justify="left", wraplength=190)
+        self.footer.pack(side="bottom", anchor="w", padx=18, pady=14)
+
+    def add_page(self, name, icon, factory):
+        b = ctk.CTkButton(self.side, text=f"  {icon}   {name}", anchor="w", height=38, corner_radius=10,
+                          font=T.font(13), fg_color="transparent", hover_color=T.NAVY_CARD,
+                          text_color=T.MUTED, command=lambda: self.show(name))
+        b.pack(fill="x", padx=10, pady=2)
+        self.navbtns[name] = b
+        self.pages[name] = factory
+
+    def show(self, name):
+        if self.current is not None:
+            self.current.destroy()
+        for n, b in self.navbtns.items():
+            b.configure(fg_color=T.ACCENT if n == name else "transparent",
+                        text_color="#ffffff" if n == name else T.MUTED)
+        self.current = self.pages[name](self.body, self)
+        self.current.pack(fill="both", expand=True, padx=24, pady=20)
+        self.current_name = name
+
+
+def page_header(master, title, subtitle=""):
+    h = ctk.CTkFrame(master, fg_color="transparent")
+    h.pack(fill="x", pady=(0, 14))
+    ctk.CTkLabel(h, text=title, font=T.font(22, "bold"), text_color=T.TEXT).pack(anchor="w")
+    if subtitle:
+        ctk.CTkLabel(h, text=subtitle, font=T.font(12), text_color=T.MUTED).pack(anchor="w")
+    return h

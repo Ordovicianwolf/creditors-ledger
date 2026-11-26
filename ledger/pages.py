@@ -1,0 +1,425 @@
+"""Screens of the creditors ledger. Each page is a frame built fresh when opened."""
+import os
+import subprocess
+import sys
+from datetime import date
+from tkinter import filedialog
+
+import customtkinter as ctk
+import pandas as pd
+
+from core import theme as T
+from core.excel_io import MappingError, export, parse_date
+from core.paths import config_file
+from core.widgets import DataTable, Kpi, button, page_header, toast
+
+from .store import AGE_BUCKETS, c2m, m2c
+
+
+def _d(iso):
+    return date.fromisoformat(iso).strftime("%d-%b-%Y") if iso else ""
+
+
+def _open_file(path):
+    if sys.platform.startswith("win"):
+        os.startfile(path)  # noqa: S606
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def _save_as(app, default_name):
+    return filedialog.asksaveasfilename(parent=app, defaultextension=".xlsx", initialfile=default_name,
+                                        filetypes=[("Excel", "*.xlsx")])
+
+
+def _export(app, default_name, sheets, title):
+    path = _save_as(app, default_name)
+    if not path:
+        return
+    try:
+        export(path, sheets, title)
+        toast(app, f"Saved {os.path.basename(path)}")
+        _open_file(path)
+    except PermissionError:
+        toast(app, "Could not save: the file is open in Excel. Close it and try again.", "bad", 6000)
+
+
+def _creditor_picker(master, app, on_change, include_all=False):
+    names = [c["name"] for c in app.ledger.creditors()]
+    opts = (["All creditors"] if include_all else []) + names
+    var = ctk.StringVar(value=getattr(app, "focus_creditor", None) or (opts[0] if opts else ""))
+    if var.get() not in opts and opts:
+        var.set(opts[0])
+    cb = ctk.CTkComboBox(master, values=opts or ["(no creditors yet)"], variable=var, width=300, height=34,
+                         command=lambda v: on_change(v), fg_color=T.NAVY_CARD, border_color=T.EDGE,
+                         button_color=T.NAVY_CARD_2, dropdown_fg_color=T.NAVY_CARD, font=T.font(12))
+    return cb, var
+
+
+def _cid(app, name):
+    return None if not name or name == "All creditors" else app.ledger.creditor_id(name, create=False)
+
+
+# ------------------------------------------------------------------ Overview
+class Overview(ctk.CTkFrame):
+    COLS = [("name", "Creditor", 260, "w"), ("open_count", "Open bills", 90, "e"),
+            ("invoices_due", "Invoices due", 150, "e"), ("unallocated", "Unallocated paid", 150, "e"),
+            ("balance", "Net balance", 150, "e")]
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        cut = app.ledger.cutoff
+        page_header(self, "Overview", f"Opening balances cut-off: {cut:%d-%b-%Y}" if cut else
+                    "No data yet. Start on the Import page.")
+        k = ctk.CTkFrame(self, fg_color="transparent"); k.pack(fill="x", pady=(0, 14))
+        self.k = [Kpi(k, "Invoices due"), Kpi(k, "Unallocated payments", colour=T.WARN),
+                  Kpi(k, "Net balance owed"), Kpi(k, "Creditors")]
+        for i, w in enumerate(self.k):
+            w.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0))
+            k.grid_columnconfigure(i, weight=1)
+        bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(bar, text="Creditors  ·  double-click a row for its statement  ·  amber = we have overpaid / advance", text_color=T.MUTED,
+                     font=T.font(12)).pack(side="left")
+        button(bar, "Export to Excel", self.export, primary=False, width=140).pack(side="right")
+        button(bar, "Auto-allocate all (FIFO)", self.auto, width=190).pack(side="right", padx=8)
+        self.table = DataTable(self, self.COLS, height=16)
+        self.table.pack(fill="both", expand=True)
+        self.table.tree.bind("<Double-1>", self.open_statement)
+        self.refresh()
+
+    def refresh(self):
+        rows = self.app.ledger.summary()
+        for r in rows:
+            r["_tag"] = "warn" if r["balance"] < 0 else (None if r["balance"] else "muted")
+            for f in ("invoices_due", "unallocated", "balance"):
+                r[f] = c2m(r[f])
+        self.rows = rows
+        self.table.load(rows)
+        tot = lambda f: sum(r[f] for r in rows)  # noqa: E731
+        self.k[0].set(T.money(tot("invoices_due")))
+        self.k[1].set(T.money(tot("unallocated")))
+        self.k[2].set(T.money(tot("balance")))
+        self.k[3].set(str(len(rows)))
+
+    def auto(self):
+        n = self.app.ledger.auto_allocate_all()
+        toast(self.app, f"Allocated {T.money(c2m(n))} oldest-invoice-first." if n else "Nothing left to allocate.",
+              "good" if n else "warn")
+        self.refresh()
+
+    def open_statement(self, _e):
+        sel = self.table.selected()
+        if sel:
+            self.app.focus_creditor = sel[0]["name"]
+            self.app.show("Statement")
+
+    def export(self):
+        df = pd.DataFrame([{c[1]: r[c[0]] for c in self.COLS} for r in self.rows])
+        _export(self.app, f"Creditors_summary_{date.today():%Y-%m-%d}.xlsx", {"Summary": df},
+                f"Creditors summary as at {date.today():%d-%b-%Y}")
+
+
+# ------------------------------------------------------------------ Import
+class ImportPage(ctk.CTkFrame):
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        page_header(self, "Import from Excel",
+                    "Step 1: outstanding invoices at the cut-off become opening balances.  "
+                    "Step 2: payments after the cut-off land in Unallocated.")
+        card = ctk.CTkFrame(self, fg_color=T.NAVY_CARD, corner_radius=14); card.pack(fill="x")
+        r1 = ctk.CTkFrame(card, fg_color="transparent"); r1.pack(fill="x", padx=18, pady=(16, 8))
+        ctk.CTkLabel(r1, text="Cut-off date", font=T.font(12, "bold"), width=110, anchor="w").pack(side="left")
+        cut = app.ledger.cutoff
+        self.cut = ctk.CTkEntry(r1, width=140, height=34, placeholder_text="30-06-2026", fg_color=T.NAVY_BG,
+                                border_color=T.EDGE)
+        if cut:
+            self.cut.insert(0, cut.strftime("%d-%m-%Y"))
+        self.cut.pack(side="left")
+        button(r1, "1.  Import outstanding invoices…", self.do_invoices, width=250).pack(side="left", padx=12)
+        r2 = ctk.CTkFrame(card, fg_color="transparent"); r2.pack(fill="x", padx=18, pady=(0, 16))
+        ctk.CTkLabel(r2, text="", width=110).pack(side="left")
+        ctk.CTkLabel(r2, text="", width=140).pack(side="left")
+        button(r2, "2.  Import payments…", self.do_payments, width=250).pack(side="left", padx=12)
+        button(r2, "Edit column names", lambda: _open_file(config_file("column_map.json")),
+               primary=False, width=160).pack(side="right")
+
+        ctk.CTkLabel(self, text="Rows not imported", text_color=T.MUTED, font=T.font(12)).pack(anchor="w", pady=(16, 6))
+        self.log = DataTable(self, [("file", "File", 260, "w"), ("row", "Excel row", 80, "e"),
+                                    ("reason", "Reason", 520, "w")], height=6)
+        self.log.pack(fill="x")
+        ctk.CTkLabel(self, text="Import history", text_color=T.MUTED, font=T.font(12)).pack(anchor="w", pady=(16, 6))
+        self.hist = DataTable(self, [("at", "When", 160, "w"), ("kind", "Type", 100, "w"),
+                                     ("filename", "File", 420, "w"), ("added", "Added", 80, "e"),
+                                     ("skipped", "Skipped", 80, "e")], height=6)
+        self.hist.pack(fill="both", expand=True)
+        footer = ctk.CTkFrame(self, fg_color="transparent"); footer.pack(fill="x", pady=(10, 0))
+        button(footer, "Start over (delete all data)", self.reset, primary=False, width=220).pack(side="right")
+        self.refresh()
+
+    def refresh(self):
+        rows = [dict(r) for r in self.app.ledger.con.execute("SELECT * FROM imports ORDER BY id DESC")]
+        for r in rows:
+            r["filename"] = os.path.basename(r["filename"] or "")
+            r["at"] = r["at"].replace("T", " ")
+            r["added"] = str(r["added"]); r["skipped"] = str(r["skipped"])
+        self.hist.load(rows)
+
+    def _pick(self):
+        return filedialog.askopenfilename(parent=self.app, filetypes=[("Excel", "*.xlsx *.xls")])
+
+    def _show(self, path, res, what):
+        self.log.load([{"file": os.path.basename(path), "row": str(r), "reason": why, "_tag": "warn"}
+                       for r, why in res.skipped])
+        toast(self.app, res.summary(what), "warn" if res.skipped else "good")
+        self.refresh()
+
+    def do_invoices(self, path=None):
+        cut = parse_date(self.cut.get())
+        if not cut:
+            toast(self.app, "Enter the cut-off date first, e.g. 30-06-2026.", "bad"); return
+        path = path or self._pick()
+        if not path:
+            return
+        try:
+            self._show(path, self.app.ledger.import_invoices(path, cut), "invoices")
+        except MappingError as e:
+            toast(self.app, str(e), "bad", 9000)
+
+    def do_payments(self, path=None):
+        if not self.app.ledger.cutoff:
+            toast(self.app, "Import the outstanding invoices first (step 1).", "bad"); return
+        path = path or self._pick()
+        if not path:
+            return
+        try:
+            self._show(path, self.app.ledger.import_payments(path), "payments")
+        except MappingError as e:
+            toast(self.app, str(e), "bad", 9000)
+
+    def reset(self):
+        d = ctk.CTkInputDialog(text="Type DELETE to remove all creditors, invoices, payments and allocations.",
+                               title="Start over")
+        if (d.get_input() or "").strip() == "DELETE":
+            self.app.ledger.reset()
+            toast(self.app, "All data deleted.", "warn")
+            self.refresh()
+
+
+# ------------------------------------------------------------------ Allocate
+class Allocate(ctk.CTkFrame):
+    PCOLS = [("creditor", "Creditor", 220, "w"), ("date", "Date", 100, "w"), ("reference", "Ref", 80, "w"),
+             ("amount", "Paid", 120, "e"), ("unallocated", "Unallocated", 120, "e")]
+    ICOLS = [("inv_no", "Invoice", 130, "w"), ("date", "Date", 100, "w"), ("age", "Days", 60, "e"),
+             ("amount", "Amount", 120, "e"), ("outstanding", "Outstanding", 120, "e"),
+             ("suggest", "FIFO suggests", 120, "e"), ("allocated", "From this payment", 130, "e")]
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        self.pid = None
+        page_header(self, "Allocate payments", "Pick a payment, then apply the oldest-first suggestion "
+                    "or allocate to chosen invoices. Partial amounts are fine.")
+        bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", pady=(0, 8))
+        self.cb, self.cvar = _creditor_picker(bar, app, lambda v: self.refresh(), include_all=True)
+        self.cvar.set(getattr(app, "focus_creditor", None) or "All creditors")
+        self.cb.pack(side="left")
+        self.show_all = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(bar, text="Show fully allocated too", variable=self.show_all, command=self.refresh,
+                        font=T.font(12), border_color=T.EDGE, fg_color=T.ACCENT).pack(side="left", padx=14)
+        self.ptable = DataTable(self, self.PCOLS, height=8, on_select=self.pick)
+        self.ptable.pack(fill="both", expand=True)
+
+        self.info = ctk.CTkLabel(self, text="Select a payment above.", font=T.font(13, "bold"), text_color=T.TEXT)
+        self.info.pack(anchor="w", pady=(10, 0))
+        act = ctk.CTkFrame(self, fg_color="transparent"); act.pack(fill="x", pady=(6, 10))
+        button(act, "Apply FIFO suggestion", self.apply_fifo, width=190).pack(side="left")
+        button(act, "Allocate to selected invoice…", self.manual, primary=False, width=230).pack(side="left", padx=8)
+        button(act, "Undo this payment's allocations", self.undo, primary=False, width=240).pack(side="right")
+        self.itable = DataTable(self, self.ICOLS, height=8)
+        self.itable.pack(fill="both", expand=True)
+        self.refresh()
+
+    def refresh(self):
+        lg = self.app.ledger
+        rows = lg.payments(_cid(self.app, self.cvar.get()), unallocated_only=not self.show_all.get())
+        for r in rows:
+            r["date"] = _d(r["pay_date"])
+            r["_tag"] = "warn" if r["unallocated"] else "muted"
+            r["amount"], r["unallocated"] = c2m(r["amount"]), c2m(r["unallocated"])
+        self.prows = rows
+        self.ptable.load(rows)
+        keep = [i for i, r in enumerate(rows) if r["id"] == self.pid]
+        if keep:
+            self.ptable.tree.selection_set(str(keep[0]))
+        else:
+            self.pid = None
+            self.itable.load([])
+            self.info.configure(text="Select a payment above." if rows else "No unallocated payments.")
+
+    def pick(self, sel):
+        if not sel:
+            return
+        self.pid = sel[0]["id"]
+        self.load_invoices()
+
+    def load_invoices(self):
+        lg = self.app.ledger
+        p = lg.payment(self.pid)
+        sug = dict(lg.fifo_suggestion(self.pid))
+        mine = {}
+        for a in lg.allocations(payment_id=self.pid):
+            mine[a["invoice_id"]] = mine.get(a["invoice_id"], 0) + a["amount"]
+        today = date.today()
+        rows = []
+        for i in lg.invoices(p["creditor_id"]):
+            if i["outstanding"] == 0 and i["id"] not in mine:
+                continue
+            rows.append({"id": i["id"], "inv_no": i["inv_no"], "date": _d(i["inv_date"]),
+                         "age": (today - date.fromisoformat(i["inv_date"])).days,
+                         "amount": c2m(i["amount"]), "outstanding": c2m(i["outstanding"]),
+                         "suggest": c2m(sug[i["id"]]) if i["id"] in sug else None,
+                         "allocated": c2m(mine[i["id"]]) if i["id"] in mine else None,
+                         "_tag": "good" if i["id"] in sug else None})
+        self.irows = rows
+        self.itable.load(rows)
+        left = p["unallocated"]
+        extra = "" if rows else "   ·  this creditor has no open invoices (a true advance)"
+        self.info.configure(text=f"{p['creditor']}  ·  {_d(p['pay_date'])}  ·  unallocated {T.money(c2m(left))}{extra}",
+                            text_color=T.WARN if left else T.GOOD)
+
+    def _after(self, msg, kind="good"):
+        toast(self.app, msg, kind)
+        pid = self.pid
+        self.refresh()
+        self.pid = pid
+        if any(r["id"] == pid for r in self.prows):
+            self.load_invoices()
+        else:
+            self.pid = None
+            self.itable.load([])
+
+    def apply_fifo(self):
+        if not self.pid:
+            return toast(self.app, "Select a payment first.", "warn")
+        plan = self.app.ledger.fifo_suggestion(self.pid)
+        if not plan:
+            return toast(self.app, "No open invoices to allocate to.", "warn")
+        n = self.app.ledger.allocate(self.pid, plan)
+        self._after(f"Allocated {T.money(c2m(n))} across {len(plan)} invoice(s).")
+
+    def manual(self):
+        sel = self.itable.selected()
+        if not self.pid or not sel:
+            return toast(self.app, "Select a payment, then an invoice in the lower table.", "warn")
+        inv = sel[0]
+        p = self.app.ledger.payment(self.pid)
+        default = min(c2m(p["unallocated"]), inv["outstanding"])
+        d = ctk.CTkInputDialog(title="Allocate", text=f"Amount to allocate to {inv['inv_no']}\n"
+                               f"(outstanding {T.money(inv['outstanding'])}, payment has {T.money(c2m(p['unallocated']))} left)\n"
+                               f"Leave blank for {T.money(default)}")
+        val = d.get_input()
+        if val is None:
+            return
+        try:
+            amt = float(val.replace(",", "")) if val.strip() else default
+            self.app.ledger.allocate(self.pid, [(inv["id"], m2c(amt))])
+            self._after(f"Allocated {T.money(amt)} to {inv['inv_no']}.")
+        except ValueError as e:
+            toast(self.app, str(e) if str(e) and "could not convert" not in str(e) else "Enter a number.", "bad")
+
+    def undo(self):
+        if not self.pid:
+            return toast(self.app, "Select a payment first.", "warn")
+        n = self.app.ledger.unallocate(self.pid)
+        self._after(f"Removed {n} allocation line(s); the payment is back in Unallocated.", "warn")
+
+
+# ------------------------------------------------------------------ Statement
+class Statement(ctk.CTkFrame):
+    COLS = [("date", "Date", 100, "w"), ("type", "Type", 120, "w"), ("ref", "Ref", 120, "w"),
+            ("credit", "Invoice (Cr)", 130, "e"), ("debit", "Payment (Dr)", 130, "e"),
+            ("balance", "Balance", 130, "e"), ("note", "Status / allocated to", 330, "w")]
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        page_header(self, "Creditor statement", "Invoices and payments in date order. Balance = what we owe.")
+        bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", pady=(0, 8))
+        self.cb, self.cvar = _creditor_picker(bar, app, lambda v: self.refresh())
+        self.cb.pack(side="left")
+        button(bar, "Export to Excel", self.export, primary=False, width=140).pack(side="right")
+        k = ctk.CTkFrame(self, fg_color="transparent"); k.pack(fill="x", pady=(0, 10))
+        self.k = [Kpi(k, "Invoices due"), Kpi(k, "Unallocated payments", colour=T.WARN), Kpi(k, "Balance owed")]
+        for i, w in enumerate(self.k):
+            w.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0)); k.grid_columnconfigure(i, weight=1)
+        self.table = DataTable(self, self.COLS, height=16)
+        self.table.pack(fill="both", expand=True)
+        self.refresh()
+
+    def refresh(self):
+        self.app.focus_creditor = self.cvar.get()
+        cid = _cid(self.app, self.cvar.get())
+        if not cid:
+            self.table.load([]); return
+        lines = self.app.ledger.statement(cid)
+        for ln in lines:
+            ln["date"] = _d(ln["date"])
+            for f in ("credit", "debit", "balance"):
+                ln[f] = c2m(ln[f]) if (ln[f] or f == "balance") else None
+        self.lines = lines
+        self.table.load(lines)
+        s = next(x for x in self.app.ledger.summary() if x["id"] == cid)
+        self.k[0].set(T.money(c2m(s["invoices_due"])))
+        self.k[1].set(T.money(c2m(s["unallocated"])))
+        self.k[2].set(T.money(c2m(s["balance"])))
+
+    def export(self):
+        name = self.cvar.get()
+        df = pd.DataFrame([{c[1]: ln[c[0]] for c in self.COLS} for ln in getattr(self, "lines", [])])
+        safe = "".join(ch for ch in name if ch.isalnum() or ch in " -_").strip()
+        _export(self.app, f"Statement_{safe}_{date.today():%Y-%m-%d}.xlsx", {"Statement": df},
+                f"Statement: {name} (as at {date.today():%d-%b-%Y})")
+
+
+# ------------------------------------------------------------------ Ageing
+class Ageing(ctk.CTkFrame):
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        page_header(self, "Age analysis", "Outstanding invoices by age, less payments not yet allocated. "
+                    "Change the date to see any past month-end.")
+        bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(bar, text="As at", font=T.font(12, "bold")).pack(side="left", padx=(0, 8))
+        self.asat = ctk.CTkEntry(bar, width=130, height=34, fg_color=T.NAVY_CARD, border_color=T.EDGE)
+        self.asat.insert(0, date.today().strftime("%d-%m-%Y"))
+        self.asat.pack(side="left")
+        button(bar, "Refresh", self.refresh, width=100).pack(side="left", padx=8)
+        button(bar, "Export to Excel", self.export, primary=False, width=140).pack(side="right")
+        self.cols = ([("creditor", "Creditor", 200, "w")] + [(b[2], b[2], 112, "e") for b in AGE_BUCKETS] +
+                     [("invoices", "Invoices", 120, "e"), ("unallocated", "Unallocated", 120, "e"),
+                      ("net", "Net owed", 120, "e")])
+        self.table = DataTable(self, self.cols, height=18)
+        self.table.pack(fill="both", expand=True)
+        self.refresh()
+
+    def refresh(self):
+        d = parse_date(self.asat.get())
+        if not d:
+            return toast(self.app, "Date not readable. Use 30-11-2026.", "bad")
+        rows = self.app.ledger.ageing(d)
+        keys = [c[0] for c in self.cols[1:]]
+        for r in rows:
+            for k in keys:
+                r[k] = c2m(r[k]) if r[k] or k == "net" else None  # blank, not 0.00: easier to scan
+            r["_tag"] = "warn" if r["net"] < 0 else None
+        total = {"creditor": "TOTAL", "_tag": "bold", **{k: round(sum(r[k] or 0 for r in rows), 2) for k in keys}}
+        self.rows = rows + ([total] if rows else [])
+        self.table.load(self.rows)
+        self.d = d
+
+    def export(self):
+        df = pd.DataFrame([{c[1]: r[c[0]] for c in self.cols} for r in getattr(self, "rows", [])])
+        _export(self.app, f"Creditors_ageing_{self.d:%Y-%m-%d}.xlsx", {"Ageing": df},
+                f"Creditors age analysis as at {self.d:%d-%b-%Y}")
