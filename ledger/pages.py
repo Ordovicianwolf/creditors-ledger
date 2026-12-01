@@ -137,14 +137,18 @@ class ImportPage(ctk.CTkFrame):
         if cut:
             self.cut.insert(0, cut.strftime("%d-%m-%Y"))
         self.cut.pack(side="left")
-        button(r1, "1.  Import outstanding invoices…", self.do_invoices, width=250).pack(side="left", padx=12)
+        button(r1, "1a.  Import outstanding invoices", self.do_invoices, width=260,
+               tip="Bill by bill, with ageing.\nTally: Bills Payable as at the cut-off, or a voucher register "
+                   "(e.g. Purchases) for bills after it.").pack(side="left", padx=12)
         ctk.CTkLabel(r1, text="or", font=T.font(12), text_color=T.MUTED).pack(side="left")
-        button(r1, "Opening balances (one per creditor)…", self.do_balances, primary=False,
-               width=270).pack(side="left", padx=12)
+        button(r1, "1b.  Import opening balances (one per creditor)", self.do_balances, width=340,
+               tip="One total per creditor, when bills aren't available (e.g. company split by year).\n"
+                   "Tally: Group Summary of Sundry Creditors, Detailed, period ending at the cut-off.").pack(side="left", padx=12)
         r2 = ctk.CTkFrame(card, fg_color="transparent"); r2.pack(fill="x", padx=18, pady=(0, 16))
         ctk.CTkLabel(r2, text="", width=110).pack(side="left")
         ctk.CTkLabel(r2, text="", width=140).pack(side="left")
-        button(r2, "2.  Import payments…", self.do_payments, width=250).pack(side="left", padx=12)
+        button(r2, "2.  Import payments", self.do_payments, width=260,
+               tip="Payments after the cut-off; they wait in Unallocated.\nTally: Payment Register exported to Excel.").pack(side="left", padx=12)
         button(r2, "Edit column names", lambda: _open_file(config_file("column_map.json")),
                primary=False, width=160).pack(side="right")
 
@@ -503,7 +507,7 @@ class Allocate(ctk.CTkFrame):
         self.info.pack(anchor="w", pady=(10, 0))
         act = ctk.CTkFrame(self, fg_color="transparent"); act.pack(fill="x", pady=(6, 10))
         button(act, "Apply FIFO suggestion", self.apply_fifo, width=190).pack(side="left")
-        button(act, "Allocate to selected invoice…", self.manual, primary=False, width=230).pack(side="left", padx=8)
+        button(act, "Allocate to selected invoice", self.manual, primary=False, width=230).pack(side="left", padx=8)
         button(act, "Undo this payment's allocations", self.undo, primary=False, width=240).pack(side="right")
         self.itable = DataTable(self, self.ICOLS, height=8)
         self.itable.pack(fill="both", expand=True)

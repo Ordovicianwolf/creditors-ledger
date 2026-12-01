@@ -129,12 +129,45 @@ class Kpi(ctk.CTkFrame):
             self.val.configure(text_color=colour)
 
 
-def button(master, text, command, primary=True, **kw):
-    return ctk.CTkButton(master, text=text, command=command, corner_radius=10, height=34,
-                         font=T.font(12, "bold"),
-                         fg_color=T.ACCENT if primary else T.NAVY_CARD_2,
-                         hover_color=T.ACCENT_HOVER if primary else T.EDGE,
-                         border_width=0 if primary else 1, border_color=T.EDGE, **kw)
+def button(master, text, command, primary=True, tip=None, **kw):
+    b = ctk.CTkButton(master, text=text, command=command, corner_radius=10, height=34,
+                      font=T.font(12, "bold"),
+                      fg_color=T.ACCENT if primary else T.NAVY_CARD_2,
+                      hover_color=T.ACCENT_HOVER if primary else T.EDGE,
+                      border_width=0 if primary else 1, border_color=T.EDGE, **kw)
+    if tip:
+        Tooltip(b, tip)
+    return b
+
+
+class Tooltip:
+    """Small note that appears when the mouse rests on a widget for half a second."""
+
+    def __init__(self, widget, text, delay=500):
+        self.widget, self.text, self.delay, self.tip, self.job = widget, text, delay, None, None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _e=None):
+        self._hide()
+        self.job = self.widget.after(self.delay, self._show)
+
+    def _show(self):
+        x = self.widget.winfo_rootx()
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tw.configure(bg=T.EDGE)
+        tk.Label(tw, text=self.text, justify="left", bg=T.NAVY_CARD_2, fg=T.TEXT, font=(T.FONT, 10),
+                 wraplength=int(360 * ui_scale(self.widget)), padx=10, pady=6).pack(padx=1, pady=1)
+
+    def _hide(self, _e=None):
+        if self.job:
+            self.widget.after_cancel(self.job); self.job = None
+        if self.tip:
+            self.tip.destroy(); self.tip = None
 
 
 def toast(root, text, kind="good", ms=3500):
