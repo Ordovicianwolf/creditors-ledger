@@ -18,6 +18,8 @@ ROWS = [  # Date, Particulars, Vch Type, Vch No., Debit, Credit
     (datetime(2025, 7, 31), "Beta Labs", "Journal", "299", 177000, None),
     (datetime(2025, 7, 31), "Beta Labs", "Tax Invoice (Purchase)", "00053", 48572500, None),
     (datetime(2025, 7, 31), "Beta Labs", "Petty Cash Payment", "12", 5000, None),
+    (datetime(2025, 7, 31), "Cash in Hand", "Petty Cash Payment", "13", 6000, None),
+    (datetime(2025, 7, 31), "IDDA IMPREST A/C", "Journal", "300", 7000, None),
     (datetime(2025, 7, 31), "Beta Labs", "Debit Note", "NOPE", None, 1000),
 ]
 
@@ -39,13 +41,19 @@ def test_register_import(tmp_path):
     lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
     res = lg.import_invoices(f, date(2024, 12, 31))
     inv = {i["inv_no"]: i for i in lg.invoices()}
-    assert set(inv) == {"INV/1", "00053"}            # supplier ref kept as text, leading zeros intact
-    assert c2m(inv["INV/1"]["amount"]) == 750000     # debit note netted off
+    assert set(inv) == {"INV/1", "00053", "299"}     # supplier ref kept as text; journal to a supplier = bill
+    assert c2m(inv["INV/1"]["outstanding"]) == 750000  # debit note knocked off
     assert inv["00053"]["kind"] == "bill"            # after cut-off
-    assert res.added == 2 and res.reduced == 1
+    assert res.added == 3 and res.reduced == 1 and res.credits == 1   # NOPE: no bill, stays as a credit
     why = " | ".join(w for _, w in res.skipped)
-    assert "Educational" in why and "Journal" in why and "Petty Cash" in why and "NOPE" in why
+    assert "Educational" in why and "IMPREST" in why and "cash purchase" in why and "CHECK: Petty Cash Payment posted to Beta Labs" in why
     assert len(res.skipped) == 4
+    beta = next(c for c in lg.summary() if c["name"] == "Beta Labs")
+    assert c2m(beta["balance"]) == 48572500 + 177000 - 1000
+    # re-import changes nothing (debit notes are not knocked off twice)
+    again = lg.import_invoices(f, date(2024, 12, 31))
+    assert again.added == 0 and again.reduced == 0 and c2m(lg.invoices()[0]["outstanding"]) in (750000, 48572500, 177000)
+    assert c2m(next(i for i in lg.invoices() if i["inv_no"] == "INV/1")["outstanding"]) == 750000
 
 
 def test_supplier_invoice_no_beats_vch_no(tmp_path):

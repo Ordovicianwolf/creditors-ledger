@@ -1,5 +1,5 @@
 {
-  "_help": "Header names the importer accepts for each field. Matching ignores case, spaces and punctuation. Add your own export's header text to the list; title rows above the header are skipped automatically. Order matters: the first alias found wins. Voucher registers: only purchase-type vouchers load as bills; Debit Notes reduce the bill with the same number; Journals and cash vouchers are listed as skipped.",
+  "_help": "Header names the importer accepts for each field. Matching ignores case, spaces and punctuation. Add your own export's header text to the list; title rows above the header are skipped automatically. Order matters: the first alias found wins. Voucher registers: only purchase-type vouchers load as bills; Debit Notes reduce the bill with the same number; Journals load as bills unless the party name contains a word in voucher_rules.journal_skip_words; cash vouchers are skipped (and flagged if posted to a party that is not cash/bank).",
   "invoices": {
     "creditor": {
       "aliases": [
@@ -100,5 +100,20 @@
       ],
       "required": false
     }
+  },
+  "voucher_rules": {
+    "journal_skip_words": [
+      "imprest",
+      "cash",
+      "bank",
+      "salary",
+      "salaries"
+    ],
+    "cash_ledger_words": [
+      "cash",
+      "bank",
+      "petty",
+      "imprest"
+    ]
   }
 }

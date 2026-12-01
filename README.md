@@ -16,8 +16,10 @@ an **Unallocated** bucket until you tie it to invoices.
 
 **New bills after the cut-off:** the same button takes a Tally voucher register (e.g. Purchases ledger,
 Vch Type = Tax Invoice, exported to Excel; `.xls` files from Tally are fine). Purchase vouchers load as
-bills, a Debit Note reduces the bill with the same number, Journals and cash vouchers are listed as
-skipped. Bill number = *Supplier Invoice No.* if that column is exported, otherwise *Vch No.*
+bills, and so do Journals to a supplier (journals to imprest/cash/bank/salary are skipped). A Debit
+Note goes in as a credit "DN <no>" and is knocked off the bill with the same number; with no such bill
+it waits in Unallocated. Cash vouchers are skipped, and flagged "CHECK" if posted to a party instead of
+cash/bank. Word lists: `voucher_rules` in `config/column_map.json`. Bill number = *Supplier Invoice No.* if that column is exported, otherwise *Vch No.*
 Educational Tally hides most dates ("Educational"), so those rows are skipped until you use a licensed copy.
 
 Re-importing the same file is safe: existing invoices/payments are skipped.

@@ -60,12 +60,15 @@ def _key(name):
 class ImportResult:
     added: int = 0
     reduced: int = 0  # bills cut down by a debit note
+    credits: int = 0  # debit notes with no bill to match, kept as unallocated credits
     skipped: list = field(default_factory=list)  # (excel_row, reason)
 
     def summary(self, what):
         s = f"{self.added} {what} imported"
         if self.reduced:
-            s += f", {self.reduced} reduced by debit notes"
+            s += f", {self.reduced} debit notes knocked off their bills"
+        if self.credits:
+            s += f", {self.credits} debit notes kept as unallocated credits"
         if self.skipped:
             s += f", {len(self.skipped)} rows skipped"
         return s
@@ -118,6 +121,10 @@ class Ledger:
             return "bill"
         if "debit note" in t:
             return "debit_note"
+        if "journal" in t:
+            return "journal"
+        if "cash" in t or "payment" in t or "receipt" in t or "contra" in t:
+            return "cash"
         if "purchase" in t or "tax invoice" in t or t in ("bill", "bills"):
             return "bill"
         return "other"
@@ -137,6 +144,8 @@ class Ledger:
         df = read_mapped(path, self.map["invoices"])
         res = ImportResult()
         notes = []  # debit notes, applied after all bills in the file are in
+        rules = self.map.get("voucher_rules", {})
+        notes_dates = {}
         with self.con:
             self.set("cutoff", cutoff.isoformat())
             imp = self._new_import("invoices", path)
@@ -146,6 +155,17 @@ class Ledger:
                 if name is None or str(name).strip() == "" or str(name).lower() in ("nan", "grand total", "total"):
                     continue  # blank / Tally total lines: not worth reporting
                 kind_v = self._vch_kind(r.get("vch_type"))
+                lname = str(name).lower()
+                if kind_v == "cash":
+                    if any(w in lname for w in rules.get("cash_ledger_words", [])):
+                        res.skipped.append((row, f"{r['vch_type']}: cash purchase, not on a supplier"))
+                    else:
+                        res.skipped.append((row, f"CHECK: {r['vch_type']} posted to {name}, not to cash/bank"))
+                    continue
+                if kind_v == "journal":
+                    if any(w in lname for w in rules.get("journal_skip_words", [])):
+                        res.skipped.append((row, f"Journal to {name}: not a supplier")); continue
+                    kind_v = "bill"
                 if kind_v == "other":
                     res.skipped.append((row, f"{r['vch_type']} voucher: not a supplier bill")); continue
                 d, no = parse_date(r["date"]), self._ref(r["invoice_no"])
@@ -159,7 +179,7 @@ class Ledger:
                 if no is None:
                     res.skipped.append((row, "invoice number missing")); continue
                 if kind_v == "debit_note":
-                    notes.append((row, name, no, amt)); continue
+                    notes.append((row, name, no, amt)); notes_dates[row] = d; continue
                 cid = self.creditor_id(name)
                 kind = "opening" if d <= cutoff else "bill"
                 try:
@@ -168,17 +188,25 @@ class Ledger:
                     res.added += 1
                 except Exception:
                     res.skipped.append((row, f"invoice {no} already loaded for {name}"))
+            # Debit notes go in as credits (ref "DN <no>") so a re-import can't count them twice,
+            # then knock off the bill with the same number when there is room on it.
+            now = datetime.now().isoformat(timespec="seconds")
             for row, name, no, amt in notes:
-                cid = self.creditor_id(name, create=False)
-                inv = cid and self.con.execute(
-                    f"SELECT * FROM ({self._INV}) WHERE creditor_id=? AND inv_no=?", (cid, no)).fetchone()
-                if not inv:
-                    res.skipped.append((row, f"debit note {no}: no bill {no} loaded for {name}")); continue
-                if m2c(amt) >= inv["amount"] or m2c(amt) > inv["outstanding"]:
-                    res.skipped.append((row, f"debit note {no} ({amt:,.2f}) is not less than what is left on bill {no}"))
-                    continue
-                self.con.execute("UPDATE invoices SET amount = amount - ? WHERE id=?", (m2c(amt), inv["id"]))
-                res.reduced += 1
+                cid, cents = self.creditor_id(name), m2c(amt)
+                try:
+                    pid = self.con.execute("INSERT INTO payments(creditor_id,pay_date,amount,reference,import_id)"
+                                           " VALUES(?,?,?,?,?)",
+                                           (cid, notes_dates[row].isoformat(), cents, f"DN {no}", imp)).lastrowid
+                except Exception:
+                    res.skipped.append((row, f"debit note {no} already loaded for {name}")); continue
+                inv = self.con.execute(f"SELECT * FROM ({self._INV}) WHERE creditor_id=? AND inv_no=?",
+                                       (cid, no)).fetchone()
+                if inv and cents <= inv["outstanding"]:
+                    self.con.execute("INSERT INTO allocations(payment_id,invoice_id,amount,at) VALUES(?,?,?,?)",
+                                     (pid, inv["id"], cents, now))
+                    res.reduced += 1
+                else:
+                    res.credits += 1
             self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
         return res
 
@@ -328,7 +356,7 @@ class Ledger:
             note = ", ".join(a["inv_no"] for a in allocs) if allocs else ""
             if p["unallocated"] > 0:
                 note = (note + "; " if note else "") + f"UNALLOCATED {c2m(p['unallocated']):,.2f}"
-            lines.append({"date": p["pay_date"], "type": "Payment", "ref": p["reference"], "credit": 0,
+            lines.append({"date": p["pay_date"], "type": "Debit note" if p["reference"].startswith("DN ") else "Payment", "ref": p["reference"], "credit": 0,
                           "debit": p["amount"], "note": note,
                           "_tag": "warn" if p["unallocated"] > 0 else None, "_o": 1})
         lines.sort(key=lambda x: (x["date"], x["_o"]))
