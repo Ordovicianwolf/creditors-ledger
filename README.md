@@ -14,6 +14,12 @@ an **Unallocated** bucket until you tie it to invoices.
 3. **Allocate** → pick a payment → *Apply FIFO suggestion* (oldest invoice first) or select an invoice and allocate any amount (partial is fine). *Undo* puts the payment back in Unallocated. **Overview** has *Auto-allocate all (FIFO)*.
 4. **Statement** and **Age analysis** → *Export to Excel*.
 
+**No bill-wise detail at the cut-off?** (e.g. Tally company split by year that carried only lump
+balances): *Opening balances (one per creditor)* takes Group Summary › Sundry Creditors exported to
+Excel, period starting at the cut-off. Each creditor gets one "OB <date>" opening line (Cr) or an
+advance in Unallocated (Dr); FIFO knocks the opening line off first. A creditor can't have both
+bill-wise openings and a lump balance.
+
 **New bills after the cut-off:** the same button takes a Tally voucher register (e.g. Purchases ledger
 exported to Excel; `.xls` files from Tally are fine). A pop-up lists the voucher types in the file with
 counts and totals, and you say what each is: **Bill**, **Debit note** (knocked off the bill with the same

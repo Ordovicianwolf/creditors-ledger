@@ -126,7 +126,7 @@ class ImportPage(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         self.app = app
         page_header(self, "Import from Excel",
-                    "Step 1: outstanding invoices at the cut-off become opening balances.  "
+                    "Step 1: the opening position at the cut-off (bill-wise, or one balance per creditor).  "
                     "Step 2: payments after the cut-off land in Unallocated.")
         card = ctk.CTkFrame(self, fg_color=T.NAVY_CARD, corner_radius=14, border_width=1, border_color=T.EDGE); card.pack(fill="x")
         r1 = ctk.CTkFrame(card, fg_color="transparent"); r1.pack(fill="x", padx=18, pady=(16, 8))
@@ -138,6 +138,9 @@ class ImportPage(ctk.CTkFrame):
             self.cut.insert(0, cut.strftime("%d-%m-%Y"))
         self.cut.pack(side="left")
         button(r1, "1.  Import outstanding invoices…", self.do_invoices, width=250).pack(side="left", padx=12)
+        ctk.CTkLabel(r1, text="or", font=T.font(12), text_color=T.MUTED).pack(side="left")
+        button(r1, "Opening balances (one per creditor)…", self.do_balances, primary=False,
+               width=270).pack(side="left", padx=12)
         r2 = ctk.CTkFrame(card, fg_color="transparent"); r2.pack(fill="x", padx=18, pady=(0, 16))
         ctk.CTkLabel(r2, text="", width=110).pack(side="left")
         ctk.CTkLabel(r2, text="", width=140).pack(side="left")
@@ -248,6 +251,20 @@ class ImportPage(ctk.CTkFrame):
                 if not d.ok:
                     return
             self._show(path, self.app.ledger.import_invoices(path, cut, scan=scan), "invoices")
+        except MappingError as e:
+            toast(self.app, str(e), "bad", 9000)
+
+    def do_balances(self, path=None):
+        """For a Tally company split by year that only carried lump balances: Group Summary of
+        Sundry Creditors with an Opening Balance column."""
+        cut = parse_date(self.cut.get())
+        if not cut:
+            toast(self.app, "Enter the cut-off date first, e.g. 31-12-2024.", "bad"); return
+        path = path or self._pick()
+        if not path:
+            return
+        try:
+            self._show(path, self.app.ledger.import_opening_balances(path, cut), "opening balances")
         except MappingError as e:
             toast(self.app, str(e), "bad", 9000)
 

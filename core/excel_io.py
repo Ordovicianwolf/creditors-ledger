@@ -82,6 +82,21 @@ def parse_amount(v):
         return None
 
 
+def parse_side(v):
+    """'12,500.00 Cr' -> 'cr', '(300) Dr' -> 'dr', -5 -> '-', 5 -> '+', blank -> None.
+    Tally writes Dr/Cr as text in some exports and as a sign in others."""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    if isinstance(v, (int, float)):
+        return "-" if v < 0 else "+"
+    s = str(v).strip().lower().rstrip(".")
+    if s.endswith("cr"):
+        return "cr"
+    if s.endswith("dr"):
+        return "dr"
+    return "-" if s.startswith("-") or s.startswith("(") else "+"
+
+
 def parse_date(v):
     if v is None or (isinstance(v, float) and pd.isna(v)):
         return None

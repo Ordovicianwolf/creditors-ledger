@@ -115,5 +115,29 @@
       "petty",
       "imprest"
     ]
+  },
+  "balances": {
+    "creditor": {
+      "aliases": [
+        "Particulars",
+        "Ledger Name",
+        "Ledger",
+        "Party's Name",
+        "Party Name",
+        "Creditor",
+        "Supplier",
+        "Name"
+      ]
+    },
+    "amount": {
+      "aliases": [
+        "Opening Balance",
+        "Opening Bal",
+        "Opening",
+        "Closing Balance",
+        "Balance",
+        "Amount"
+      ]
+    }
   }
 }

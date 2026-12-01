@@ -87,3 +87,41 @@ def test_voucher_choices_are_asked_and_remembered(tmp_path):
 def test_bills_payable_has_no_voucher_types(tmp_path):
     lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
     assert lg.scan_register(ROOT / "samples" / "Tally_Bills_Payable_30-Jun-2026.xlsx") == []
+
+
+def test_opening_balances_one_line_per_creditor(tmp_path):
+    from openpyxl import Workbook as WB
+    wb = WB(); ws = wb.active
+    for t in ("Demo Hospital Ltd", "Group Summary", "Sundry Creditors", "1-Jan-2025 to 31-Mar-2025"):
+        ws.append([t])
+    ws.append(["Particulars", "Opening Balance"])
+    for r in (("Alpha Pharma Ltd", "1,200,000.00 Cr"), ("Beta Labs", "50,000.00 Dr"),
+              ("Gamma Ltd", None), ("Grand Total", "1,150,000.00 Cr")):
+        ws.append(list(r))
+    f = tmp_path / "gs.xlsx"; wb.save(f)
+    lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
+    cut = date(2024, 12, 31)
+    res = lg.import_opening_balances(f, cut)
+    assert res.added == 2 and res.advances == 1 and not res.skipped
+    bal = {c["name"]: c2m(c["balance"]) for c in lg.summary()}
+    assert bal["Alpha Pharma Ltd"] == 1200000 and bal["Beta Labs"] == -50000
+    # a later bill + payment: FIFO knocks the opening line off first
+    from ledger.store import m2c
+    lg.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind) VALUES(?,?,?,?,'bill')",
+                   (lg.creditor_id("Alpha Pharma Ltd"), "INV9", "2025-02-01", m2c(300000)))
+    lg.con.execute("INSERT INTO payments(creditor_id,pay_date,amount,reference) VALUES(?,?,?,?)",
+                   (lg.creditor_id("Alpha Pharma Ltd"), "2025-03-01", m2c(1000000), "PV1"))
+    lg.auto_allocate_all()
+    left = {i["inv_no"]: c2m(i["outstanding"]) for i in lg.invoices(lg.creditor_id("Alpha Pharma Ltd"))}
+    assert left == {"OB 31-Dec-2024": 200000, "INV9": 300000}
+    # numbers with signs (no Cr/Dr text): majority sign = Cr
+    wb = WB(); ws = wb.active; ws.append(["Particulars", "Opening Balance"])
+    for r in (("Delta", -500), ("Eps", -700), ("Zeta", 90)):
+        ws.append(list(r))
+    f2 = tmp_path / "gs2.xlsx"; wb.save(f2)
+    lg.import_opening_balances(f2, cut)
+    bal = {c["name"]: c2m(c["balance"]) for c in lg.summary()}
+    assert bal["Delta"] == 500 and bal["Zeta"] == -90
+    # bill-wise openings for a creditor with a lump balance are refused, and vice versa
+    again = lg.import_opening_balances(f, cut)
+    assert again.added == 0 and len(again.skipped) == 2

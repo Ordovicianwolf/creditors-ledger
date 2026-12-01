@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from core import db as cdb
-from core.excel_io import parse_amount, parse_date, read_mapped
+from core.excel_io import parse_amount, parse_date, parse_side, read_mapped
 
 MIGRATIONS = [
     """
@@ -62,12 +62,15 @@ class ImportResult:
     added: int = 0
     reduced: int = 0  # bills cut down by a debit note
     credits: int = 0  # debit notes with no bill to match, kept as unallocated credits
+    advances: int = 0  # Dr opening balances (advances paid), kept in Unallocated
     skipped: list = field(default_factory=list)  # (excel_row, reason)
 
     def summary(self, what):
         s = f"{self.added} {what} imported"
         if self.reduced:
             s += f", {self.reduced} debit notes knocked off their bills"
+        if self.advances:
+            s += f" ({self.advances} of them Dr advances, put in Unallocated)"
         if self.credits:
             s += f", {self.credits} debit notes kept as unallocated credits"
         if self.skipped:
@@ -228,6 +231,9 @@ class Ledger:
                     notes.append((row, name, no, amt, d)); continue
                 cid = self.creditor_id(name)
                 kind = "opening" if d <= cutoff else "bill"
+                if kind == "opening" and self.con.execute(
+                        "SELECT 1 FROM invoices WHERE creditor_id=? AND inv_no LIKE 'OB %'", (cid,)).fetchone():
+                    res.skipped.append((row, f"{name} already has a lump opening balance")); continue
                 try:
                     self.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind,import_id)"
                                      " VALUES(?,?,?,?,?,?)", (cid, no, d.isoformat(), m2c(amt), kind, imp))
@@ -251,6 +257,47 @@ class Ledger:
                     res.reduced += 1
                 else:
                     res.credits += 1
+            self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
+        return res
+
+    def import_opening_balances(self, path, cutoff: date) -> ImportResult:
+        """Fallback when bill-wise detail isn't available (e.g. a Tally company split by year that
+        carried lump balances): one line per creditor at the cut-off. Cr = we owe -> an opening bill
+        "OB <date>"; Dr = advance paid -> Unallocated. Creditors that already have bill-wise opening
+        invoices are refused so nothing is counted twice. Unsigned numbers: the sign most rows use
+        is taken as Cr (a creditors group is mostly Cr)."""
+        df = read_mapped(path, self.map["balances"])
+        rows = [r for r in df.to_dict("records") if not self._blank(r["creditor"])
+                and not str(r["creditor"]).strip().lower().startswith(("sundry creditors", "grand total", "total"))]
+        sides = [parse_side(r["amount"]) for r in rows]
+        signed = [x for x in sides if x in ("+", "-")]
+        cr_sign = "-" if signed.count("-") > signed.count("+") else "+"
+        ref = f"OB {cutoff:%d-%b-%Y}"
+        res = ImportResult()
+        with self.con:
+            self.set("cutoff", cutoff.isoformat())
+            imp = self._new_import("opening balances", path)
+            for r, side in zip(rows, sides):
+                row, name, amt = r["excel_row"], " ".join(str(r["creditor"]).split()), parse_amount(r["amount"])
+                if not amt:
+                    continue  # nil balance: nothing to carry
+                is_cr = side == "cr" or side == cr_sign
+                cid = self.creditor_id(name)
+                has_bills = self.con.execute("SELECT COUNT(*) FROM invoices WHERE creditor_id=? AND kind='opening' "
+                                             "AND inv_no<>?", (cid, ref)).fetchone()[0]
+                if has_bills:
+                    res.skipped.append((row, f"{name} already has bill-wise opening invoices")); continue
+                try:
+                    if is_cr:
+                        self.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind,import_id)"
+                                         " VALUES(?,?,?,?,'opening',?)", (cid, ref, cutoff.isoformat(), m2c(amt), imp))
+                    else:
+                        self.con.execute("INSERT INTO payments(creditor_id,pay_date,amount,reference,import_id)"
+                                         " VALUES(?,?,?,?,?)", (cid, cutoff.isoformat(), m2c(amt), f"{ref} advance (Dr)", imp))
+                        res.advances += 1
+                    res.added += 1
+                except Exception:
+                    res.skipped.append((row, f"opening balance for {name} already loaded"))
             self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
         return res
 
@@ -390,7 +437,8 @@ class Ledger:
         """Chronological lines with running balance (positive = we owe)."""
         lines = []
         for i in self.invoices(creditor_id):
-            lines.append({"date": i["inv_date"], "type": "Opening invoice" if i["kind"] == "opening" else "Bill",
+            lines.append({"date": i["inv_date"], "type": ("Opening balance" if i["inv_no"].startswith("OB ") else "Opening invoice")
+                          if i["kind"] == "opening" else "Bill",
                           "ref": i["inv_no"], "credit": i["amount"], "debit": 0,
                           "note": "Paid" if i["outstanding"] == 0 else
                                   (f"Part paid, {c2m(i['outstanding']):,.2f} due" if i["outstanding"] < i["amount"] else "Unpaid"),
