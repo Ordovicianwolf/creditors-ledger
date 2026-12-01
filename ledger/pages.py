@@ -141,7 +141,7 @@ class ImportPage(ctk.CTkFrame):
                tip="Bill by bill, with ageing.\nTally: Bills Payable as at the cut-off, or a voucher register "
                    "(e.g. Purchases) for bills after it.").pack(side="left", padx=12)
         ctk.CTkLabel(r1, text="or", font=T.font(12), text_color=T.MUTED).pack(side="left")
-        button(r1, "1b.  Import opening balances (one per creditor)", self.do_balances, width=340,
+        button(r1, "1b.  Import opening balances", self.do_balances, width=340,
                tip="One total per creditor, when bills aren't available (e.g. company split by year).\n"
                    "Tally: Group Summary of Sundry Creditors, Detailed, period ending at the cut-off.").pack(side="left", padx=12)
         r2 = ctk.CTkFrame(card, fg_color="transparent"); r2.pack(fill="x", padx=18, pady=(0, 16))
@@ -158,7 +158,11 @@ class ImportPage(ctk.CTkFrame):
         ctk.CTkSegmentedButton(self.skip_card.actions, values=["By reason", "Every row", "History"], variable=self.view,
                                command=lambda v: self._load_log(), font=T.font(12), height=30, width=300,
                                selected_color=T.ACCENT, unselected_color=T.NAVY_CARD_2).pack(side="left")
-        button(self.skip_card.actions, "Export list", self._export_log, primary=False, width=110).pack(side="left", padx=(8, 0))
+        self.export_btn = button(self.skip_card.actions, "Export list", self._export_log, primary=False, width=110)
+        self.export_btn.pack(side="left", padx=(8, 0))
+        self.undo_btn = button(self.skip_card.actions, "Undo selected import", self._undo, primary=False, width=180,
+                               tip="Removes everything that file added: bills, opening balances, payments, debit notes.\n"
+                                   "Allocations touching them are removed too. The file stays in History marked UNDONE.")
         self.log = DataTable(self.skip_card.body, [("reason", "Reason", 380, "w"), ("rows", "Rows", 80, "e"),
                                                    ("where", "Excel rows", 300, "w")], height=8,
                              empty="Nothing skipped. Every row of the last file went in.")
@@ -179,6 +183,9 @@ class ImportPage(ctk.CTkFrame):
             r["at"] = r["at"].replace("T", " ")
             r["at"] = r["at"][:16]
             r["filename"] = f"{r['filename']}  ({r['kind']})"
+            if r.get("undone_at"):
+                r["filename"] += f"  ·  UNDONE {r['undone_at'][:16].replace('T', ' ')}"
+                r["_tag"] = "muted"
             r["added"] = f"{r['added'] or 0:,}"; r["skipped"] = f"{r['skipped'] or 0:,}"
         self.hist.load(rows)
 
@@ -209,6 +216,8 @@ class ImportPage(ctk.CTkFrame):
         hist = self.view.get() == "History"
         (self.log.pack_forget if hist else self.hist.pack_forget)()
         (self.hist if hist else self.log).pack(fill="both", expand=True)
+        (self.export_btn.pack_forget if hist else self.undo_btn.pack_forget)()
+        (self.undo_btn if hist else self.export_btn).pack(side="left", padx=(8, 0))
         if hist:
             return
         if self.view.get() == "Every row":
@@ -226,6 +235,25 @@ class ImportPage(ctk.CTkFrame):
         self.log.load(rows)
         n = len(self.skipped)
         self.skip_card.set_badge(f"{n:,} skipped" if n else "", T.WARN)
+
+    def _undo(self):
+        sel = self.hist.selected()
+        if not sel:
+            return toast(self.app, "Pick a file in History first.", "warn")
+        r = sel[0]
+        if r.get("undone_at"):
+            return toast(self.app, "That import was already undone.", "warn")
+        imp = self.app.ledger.import_impact(r["id"])
+        msg = (f"{r['filename']}\nimported {r['at']}\n\nThis removes {imp['invoices']:,} bill/opening line(s) and "
+               f"{imp['payments']:,} payment/debit-note line(s) that this file added.")
+        if imp["allocations"]:
+            msg += (f"\n\n{imp['allocations']:,} allocation(s) touch them and will be removed too; "
+                    "the other side goes back to open / Unallocated.")
+        if not confirm(self.app, "Undo this import?", msg, "Undo import"):
+            return
+        self.app.ledger.undo_import(r["id"])
+        toast(self.app, f"Undone: {r['filename']}", "warn")
+        self.refresh()
 
     def _export_log(self):
         if not self.skipped:
@@ -314,6 +342,28 @@ class _Modal(ctk.CTkToplevel):
             pass
 
 
+class _Confirm(_Modal):
+    def __init__(self, master, title, text, ok_text):
+        super().__init__(master, title, "520x300")
+        self.ok = False
+        ctk.CTkLabel(self, text=title, font=T.font(16, "bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 6))
+        ctk.CTkLabel(self, text=text, font=T.font(12), text_color=T.TEXT, wraplength=480,
+                     justify="left").pack(anchor="w", padx=18, fill="both", expand=True)
+        foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=14)
+        button(foot, ok_text, self._yes, width=140, fg_color=T.BAD, hover_color="#dc2626").pack(side="right")
+        button(foot, "Cancel", self.destroy, primary=False, width=100).pack(side="right", padx=8)
+
+    def _yes(self):
+        self.ok = True
+        self.destroy()
+
+
+def confirm(master, title, text, ok_text="OK"):
+    d = _Confirm(master, title, text, ok_text)
+    master.wait_window(d)
+    return d.ok
+
+
 class PartiesDialog(_Modal):
     """Tick the parties whose vouchers of this type count."""
 
@@ -325,21 +375,40 @@ class PartiesDialog(_Modal):
         bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", padx=18)
         button(bar, "All", lambda: self._all(True), primary=False, width=70).pack(side="left")
         button(bar, "None", lambda: self._all(False), primary=False, width=70).pack(side="left", padx=8)
+        self.q = ctk.StringVar()
+        ent = ctk.CTkEntry(bar, textvariable=self.q, placeholder_text="Search names…  (All/None act on what's shown)",
+                           width=300, height=34, fg_color=T.NAVY_BG, border_color=T.EDGE)
+        ent.pack(side="right")
+        self.q.trace_add("write", lambda *_: self._filter())
         box = ctk.CTkScrollableFrame(self, fg_color=T.NAVY_CARD, corner_radius=12)
         box.pack(fill="both", expand=True, padx=18, pady=10)
-        self.vars = {}
+        self.vars, self.boxes = {}, {}
         for name, (n, amt) in sorted(entry["parties"].items(), key=lambda kv: kv[0].lower()):
             v = ctk.BooleanVar(value=name not in entry["excluded"])
             amt_txt = T.money(abs(amt)) + ("" if counts else (" Cr" if amt >= 0 else " Dr"))
-            ctk.CTkCheckBox(box, text=f"{name}   ·   {n} vch   ·   {amt_txt}" if counts else f"{name}   ·   {amt_txt}", variable=v, font=T.font(12),
-                            border_color=T.EDGE, fg_color=T.ACCENT).pack(anchor="w", pady=3, padx=6)
+            cb = ctk.CTkCheckBox(box, text=f"{name}   ·   {n} vch   ·   {amt_txt}" if counts else f"{name}   ·   {amt_txt}",
+                                 variable=v, font=T.font(12), border_color=T.EDGE, fg_color=T.ACCENT)
+            cb.pack(anchor="w", pady=3, padx=6)
             self.vars[name] = v
+            self.boxes[name] = cb
         foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=(0, 16))
         button(foot, "Done", self._done, width=110).pack(side="right")
 
+    def _shown(self):
+        q = self.q.get().strip().lower()
+        return [n for n in self.vars if q in n.lower()]
+
+    def _filter(self):
+        shown = set(self._shown())
+        for n, cb in self.boxes.items():
+            cb.pack_forget()
+        for n, cb in self.boxes.items():
+            if n in shown:
+                cb.pack(anchor="w", pady=3, padx=6)
+
     def _all(self, on):
-        for v in self.vars.values():
-            v.set(on)
+        for n in self._shown():
+            self.vars[n].set(on)
 
     def _done(self):
         self.entry["excluded"] = sorted(n for n, v in self.vars.items() if not v.get())

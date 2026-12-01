@@ -39,6 +39,9 @@ MIGRATIONS = [
     CREATE INDEX ix_alloc_pay ON allocations(payment_id);
     CREATE INDEX ix_alloc_inv ON allocations(invoice_id);
     """,
+    """
+    ALTER TABLE imports ADD COLUMN undone_at TEXT;
+    """,
 ]
 
 AGE_BUCKETS = [(0, 30, "0-30"), (31, 60, "31-60"), (61, 90, "61-90"),
@@ -375,6 +378,38 @@ class Ledger:
                     res.skipped.append((row, f"duplicate payment {ref or ''} {d:%d-%b-%Y} for {name}"))
             self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
         return res
+
+    # ---------- undo an import ----------
+    def import_impact(self, import_id):
+        """What undoing this import would remove: rows it added and allocations touching them."""
+        q = lambda sql: self.con.execute(sql, (import_id,) * sql.count("?")).fetchone()[0]  # noqa: E731
+        return {
+            "invoices": q("SELECT COUNT(*) FROM invoices WHERE import_id=?"),
+            "payments": q("SELECT COUNT(*) FROM payments WHERE import_id=?"),
+            "allocations": q("""SELECT COUNT(*) FROM allocations WHERE
+                                invoice_id IN (SELECT id FROM invoices WHERE import_id=?)
+                                OR payment_id IN (SELECT id FROM payments WHERE import_id=?)"""),
+        }
+
+    def undo_import(self, import_id):
+        """Remove everything one import added (bills, opening balances, payments, debit notes) in one
+        go. Allocations that touch those rows go too (the other side returns to open/unallocated).
+        The import stays in History marked as undone, so there is a trail."""
+        imp = self.con.execute("SELECT * FROM imports WHERE id=?", (import_id,)).fetchone()
+        if imp is None or imp["undone_at"]:
+            raise ValueError("That import was already undone.")
+        impact = self.import_impact(import_id)
+        with self.con:
+            self.con.execute("""DELETE FROM allocations WHERE
+                                invoice_id IN (SELECT id FROM invoices WHERE import_id=?)
+                                OR payment_id IN (SELECT id FROM payments WHERE import_id=?)""", (import_id, import_id))
+            self.con.execute("DELETE FROM invoices WHERE import_id=?", (import_id,))
+            self.con.execute("DELETE FROM payments WHERE import_id=?", (import_id,))
+            self.con.execute("""DELETE FROM creditors WHERE id NOT IN (SELECT creditor_id FROM invoices)
+                                AND id NOT IN (SELECT creditor_id FROM payments)""")
+            self.con.execute("UPDATE imports SET undone_at=? WHERE id=?",
+                             (datetime.now().isoformat(timespec="seconds"), import_id))
+        return impact
 
     # ---------- reading ----------
     _INV = """SELECT i.id, i.creditor_id, c.name AS creditor, i.inv_no, i.inv_date, i.amount, i.kind,

@@ -99,8 +99,9 @@ def read_group_summary(path):
             cur = None
         else:
             cur.unexpanded.append((name, signed(r)))
-    if not gs.groups:
-        return None  # no bold/italic tree: a plain list, read it by column names instead
+    if not gs.groups and (debit_col is None or not direct.parties):
+        return None  # plain list with one amount column: read it by column names instead
+    # Ledger-wise export (Alt+F5, no sub-group rows): every party lands in the one 'direct' group.
     if direct.parties:
         gs.groups.append(direct)
     return gs

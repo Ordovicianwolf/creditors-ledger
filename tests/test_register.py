@@ -160,3 +160,22 @@ def test_group_summary_subgroups_and_parties(tmp_path):
     assert "not itemised" in why and "IP PATIENTS" in why and "Beta Labs" in why
     again = {e["type"]: e for e in lg.scan_balances(f)["groups"]}               # remembered
     assert again["Trade Creditors"]["excluded"] == ["Beta Labs"] and not again["IP PATIENTS"]["on"]
+
+
+def test_undo_whole_import(tmp_path):
+    """A wrong file comes out in one go: its bills, debit notes and their allocations; History keeps it as undone."""
+    import pytest
+    f = tmp_path / "register.xls"
+    make_register(f)
+    lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
+    lg.import_invoices(f, date(2024, 12, 31))
+    imp = lg.con.execute("SELECT MAX(id) FROM imports").fetchone()[0]
+    impact = lg.import_impact(imp)
+    assert impact["invoices"] == 3 and impact["payments"] == 2 and impact["allocations"] == 1
+    assert lg.undo_import(imp) == impact
+    assert lg.invoices() == [] and lg.summary() == []
+    assert lg.con.execute("SELECT undone_at FROM imports WHERE id=?", (imp,)).fetchone()[0]
+    with pytest.raises(ValueError):
+        lg.undo_import(imp)
+    lg.import_invoices(f, date(2024, 12, 31))          # the right file can go back in afterwards
+    assert len(lg.invoices()) == 3
