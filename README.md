@@ -18,7 +18,10 @@ an **Unallocated** bucket until you tie it to invoices.
 balances): *Opening balances (one per creditor)* takes Group Summary › Sundry Creditors exported to
 Excel, period starting at the cut-off. Each creditor gets one "OB <date>" opening line (Cr) or an
 advance in Unallocated (Dr); FIFO knocks the opening line off first. A creditor can't have both
-bill-wise openings and a lump balance.
+bill-wise openings and a lump balance. A Group Summary in Detailed mode opens a pop-up: tick the
+sub-groups that are real creditors (patients' deposits, salaries payable are off by default), untick
+single parties; choices are remembered. Sub-groups Tally exported as one total (not expanded) are
+listed and skipped: in Tally F12 → "Expand all levels in Detailed format" = Yes, then export again.
 
 **New bills after the cut-off:** the same button takes a Tally voucher register (e.g. Purchases ledger
 exported to Excel; `.xls` files from Tally are fine). A pop-up lists the voucher types in the file with

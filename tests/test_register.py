@@ -125,3 +125,38 @@ def test_opening_balances_one_line_per_creditor(tmp_path):
     # bill-wise openings for a creditor with a lump balance are refused, and vice versa
     again = lg.import_opening_balances(f, cut)
     assert again.added == 0 and len(again.skipped) == 2
+
+
+def test_group_summary_subgroups_and_parties(tmp_path):
+    """Tally Group Summary (Detailed): bold = sub-group, italic = party, plain indented = not itemised."""
+    from openpyxl import Workbook as WB
+    from openpyxl.styles import Alignment, Font
+    wb = WB(); ws = wb.active
+    for t in ("Demo Hospital Ltd", "SUNDRY CREDITORS", "Group Summary"):
+        ws.append([t])
+    ws.append(["", "SUNDRY CREDITORS"])
+    ws.append(["Particulars", "1-Jan-2025 to 31-Dec-2025"])
+    ws.append(["", "Closing Balance"]); ws.append(["", "Debit", "Credit"])
+    rows = [("Trade Creditors", None, 1500, "b", 0), ("Alpha Pharma Ltd", None, 1000, "i", 2),
+            ("Beta Labs", 200, None, "i", 2), ("Credit Limit 90 Days", None, 700, "", 2),
+            ("IP PATIENTS", None, 300, "b", 0), ("John Patient", None, 300, "i", 2),
+            ("Internet Charges Payable A/c", None, 50, "", 0), ("Grand Total", 200, 1850, "b", 2)]
+    for name, dr, cr, style, ind in rows:
+        ws.append([name, dr, cr])
+        c = ws.cell(row=ws.max_row, column=1)
+        c.font = Font(bold=style == "b", italic=style == "i"); c.alignment = Alignment(indent=ind)
+    f = tmp_path / "gs.xlsx"; wb.save(f)
+    lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
+    scan = lg.scan_balances(f)
+    g = {e["type"]: e for e in scan["groups"]}
+    assert scan["as_at"] == date(2025, 12, 31) and scan["label"] == "Closing Balance"
+    assert not g["IP PATIENTS"]["on"] and g["Trade Creditors"]["on"]           # patients off by default
+    assert g["Trade Creditors"]["unexpanded"] == [("Credit Limit 90 Days", 700)]
+    g["Trade Creditors"]["excluded"] = ["Beta Labs"]
+    res = lg.import_opening_balances(f, date(2025, 12, 31), scan=scan)
+    bal = {c["name"]: c2m(c["balance"]) for c in lg.summary()}
+    assert bal == {"Alpha Pharma Ltd": 1000, "Internet Charges Payable A/c": 50}
+    why = " | ".join(w for _, w in res.skipped)
+    assert "not itemised" in why and "IP PATIENTS" in why and "Beta Labs" in why
+    again = {e["type"]: e for e in lg.scan_balances(f)["groups"]}               # remembered
+    assert again["Trade Creditors"]["excluded"] == ["Beta Labs"] and not again["IP PATIENTS"]["on"]

@@ -260,40 +260,85 @@ class Ledger:
             self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
         return res
 
-    def import_opening_balances(self, path, cutoff: date) -> ImportResult:
+    GROUP_SKIP_WORDS = ("patient", "salary", "salaries", "wage", "staff", "deposit")
+
+    def scan_balances(self, path):
+        """Tally Group Summary (Detailed): the sub-groups with their parties, pre-ticked from last
+        time (or on, unless the name looks like patients/salaries/deposits). None for a plain
+        two-column list, which imports as-is."""
+        from .tally_groups import read_group_summary
+        gs = read_group_summary(path)
+        if gs is None:
+            return None
+        saved = json.loads(self.get("group_choices", "{}"))
+        entries = []
+        for g in gs.groups:
+            prev = saved.get(_key(g.name))
+            entries.append({
+                "type": g.name, "count": len(g.parties), "amount": g.total,
+                "parties": {n: (1, a) for n, a in g.parties.items()},
+                "unexpanded": g.unexpanded,
+                "on": prev["on"] if prev else not any(w in g.name.lower() for w in self.GROUP_SKIP_WORDS),
+                "excluded": sorted(n for n in g.parties if prev and _key(n) in set(prev.get("excluded", [])))})
+        return {"label": gs.label, "as_at": gs.as_at, "root": gs.root, "groups": entries}
+
+    def import_opening_balances(self, path, cutoff: date, scan=None) -> ImportResult:
         """Fallback when bill-wise detail isn't available (e.g. a Tally company split by year that
         carried lump balances): one line per creditor at the cut-off. Cr = we owe -> an opening bill
         "OB <date>"; Dr = advance paid -> Unallocated. Creditors that already have bill-wise opening
-        invoices are refused so nothing is counted twice. Unsigned numbers: the sign most rows use
-        is taken as Cr (a creditors group is mostly Cr)."""
-        df = read_mapped(path, self.map["balances"])
-        rows = [r for r in df.to_dict("records") if not self._blank(r["creditor"])
-                and not str(r["creditor"]).strip().lower().startswith(("sundry creditors", "grand total", "total"))]
-        sides = [parse_side(r["amount"]) for r in rows]
-        signed = [x for x in sides if x in ("+", "-")]
-        cr_sign = "-" if signed.count("-") > signed.count("+") else "+"
-        ref = f"OB {cutoff:%d-%b-%Y}"
+        invoices are refused so nothing is counted twice.
+        Group Summary exports: only ticked sub-groups / parties go in (see scan_balances).
+        Plain lists: unsigned numbers take the sign most rows use as Cr."""
+        if scan is None:
+            scan = self.scan_balances(path)
         res = ImportResult()
+        lines = []  # (excel_row, name, signed amount, + = Cr)
+        if scan is not None:
+            saved = json.loads(self.get("group_choices", "{}"))
+            for g in scan["groups"]:
+                saved[_key(g["type"])] = {"on": g["on"], "excluded": sorted(_key(p) for p in g["excluded"])}
+                if not g["on"]:
+                    res.skipped.append(("-", f"{g['type']}: sub-group left out as you chose ({g['count']} parties)"))
+                    continue
+                for sub, amt in g["unexpanded"]:
+                    res.skipped.append(("-", f"{g['type']} > {sub}: not itemised in this file ({amt:,.2f}). "
+                                             "Set Tally to expand all levels and export again"))
+                for n, (_, amt) in g["parties"].items():
+                    if n in g["excluded"]:
+                        res.skipped.append(("-", f"{g['type']} to {n}: party left out as you chose"))
+                    else:
+                        lines.append(("-", n, amt))
+            self.set("group_choices", json.dumps(saved))
+        else:
+            df = read_mapped(path, self.map["balances"])
+            rows = [r for r in df.to_dict("records") if not self._blank(r["creditor"])
+                    and not str(r["creditor"]).strip().lower().startswith(("sundry creditors", "grand total", "total"))]
+            sides = [parse_side(r["amount"]) for r in rows]
+            signed = [x for x in sides if x in ("+", "-")]
+            cr_sign = "-" if signed.count("-") > signed.count("+") else "+"
+            for r, side in zip(rows, sides):
+                amt = parse_amount(r["amount"]) or 0
+                lines.append((r["excel_row"], r["creditor"], amt if (side == "cr" or side == cr_sign) else -amt))
+        ref = f"OB {cutoff:%d-%b-%Y}"
         with self.con:
             self.set("cutoff", cutoff.isoformat())
             imp = self._new_import("opening balances", path)
-            for r, side in zip(rows, sides):
-                row, name, amt = r["excel_row"], " ".join(str(r["creditor"]).split()), parse_amount(r["amount"])
-                if not amt:
+            for row, name, amt in lines:
+                name = " ".join(str(name).split())
+                if not round(amt, 2):
                     continue  # nil balance: nothing to carry
-                is_cr = side == "cr" or side == cr_sign
                 cid = self.creditor_id(name)
                 has_bills = self.con.execute("SELECT COUNT(*) FROM invoices WHERE creditor_id=? AND kind='opening' "
                                              "AND inv_no<>?", (cid, ref)).fetchone()[0]
                 if has_bills:
                     res.skipped.append((row, f"{name} already has bill-wise opening invoices")); continue
                 try:
-                    if is_cr:
+                    if amt > 0:
                         self.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind,import_id)"
                                          " VALUES(?,?,?,?,'opening',?)", (cid, ref, cutoff.isoformat(), m2c(amt), imp))
                     else:
                         self.con.execute("INSERT INTO payments(creditor_id,pay_date,amount,reference,import_id)"
-                                         " VALUES(?,?,?,?,?)", (cid, cutoff.isoformat(), m2c(amt), f"{ref} advance (Dr)", imp))
+                                         " VALUES(?,?,?,?,?)", (cid, cutoff.isoformat(), m2c(-amt), f"{ref} advance (Dr)", imp))
                         res.advances += 1
                     res.added += 1
                 except Exception:

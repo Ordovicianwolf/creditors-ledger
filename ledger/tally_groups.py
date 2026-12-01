@@ -1,0 +1,106 @@
+"""Read a Tally 'Group Summary' (Detailed) Excel export and keep its group tree.
+
+Tally marks the tree with formatting, not with columns: a top sub-group is bold, a ledger
+(party) is italic, a nested sub-group that was not expanded is a plain row with only its
+subtotal. We read that with openpyxl. Amounts sit in Debit / Credit columns under an
+'Opening Balance' or 'Closing Balance' heading (or one column with 'Cr'/'Dr' text).
+"""
+import re
+from dataclasses import dataclass, field
+
+import openpyxl
+
+from core.excel_io import parse_amount, parse_date, parse_side
+
+
+@dataclass
+class Group:
+    name: str
+    parties: dict = field(default_factory=dict)      # name -> signed amount (+ = Cr, we owe)
+    unexpanded: list = field(default_factory=list)   # [(sub-group name, signed amount)] with no parties listed
+
+    @property
+    def total(self):
+        return sum(self.parties.values()) + sum(a for _, a in self.unexpanded)
+
+
+@dataclass
+class GroupSummary:
+    root: str = ""
+    label: str = ""          # 'Opening Balance' / 'Closing Balance'
+    as_at: object = None     # date the balances are at (period start for opening, end for closing)
+    groups: list = field(default_factory=list)
+
+
+def _norm(s):
+    return re.sub(r"[^a-z]", "", str(s or "").lower())
+
+
+def read_group_summary(path):
+    """Returns a GroupSummary, or None when the file isn't a Tally group summary."""
+    try:
+        ws = openpyxl.load_workbook(path, read_only=False, data_only=True).active
+    except Exception:
+        return None
+    rows = list(ws.iter_rows(min_row=1, max_row=min(ws.max_row, 40)))
+    hdr = next((r for r in rows if _norm(r[0].value) == "particulars"), None)
+    if hdr is None:
+        return None
+    gs = GroupSummary()
+    head = rows[:hdr[0].row - 1]
+    titled = [r[1].value for r in head if len(r) > 1 and r[1].value]
+    gs.root = str(titled[0]) if titled else ""
+    period = None
+    debit_col = credit_col = amount_col = None
+    for r in rows[hdr[0].row - 1: hdr[0].row + 3]:
+        for c in r[1:]:
+            v = str(c.value or "").strip()
+            if " to " in v and period is None:
+                period = [parse_date(x.strip()) for x in v.split(" to ", 1)]
+            if _norm(v) in ("openingbalance", "closingbalance"):
+                gs.label = v
+                amount_col = c.column - 1
+            if _norm(v) == "debit" and debit_col is None:
+                debit_col = c.column - 1
+            if _norm(v) == "credit" and credit_col is None:
+                credit_col = c.column - 1
+    if not gs.label:
+        return None
+    if period:
+        gs.as_at = period[0] if gs.label.lower().startswith("opening") else period[1]
+    start = max(r[0].row for r in rows[hdr[0].row - 1: hdr[0].row + 3]
+                if any(_norm(c.value) in ("debit", "credit", "openingbalance", "closingbalance") for c in r[1:]))
+
+    def signed(r):
+        if debit_col is not None and credit_col is not None:
+            return (parse_amount(r[credit_col].value) or 0) - (parse_amount(r[debit_col].value) or 0)
+        v = r[amount_col].value
+        side = parse_side(v)
+        amt = parse_amount(v) or 0
+        return -amt if side in ("dr", "-") else amt
+
+    direct = Group(f"Directly under {gs.root or 'the group'}")
+    cur = None
+    for r in ws.iter_rows(min_row=start + 1):
+        a = r[0]
+        name = " ".join(str(a.value or "").split())
+        if not name:
+            continue
+        if name.lower() == "grand total":
+            break
+        bold, ital = bool(a.font and a.font.b), bool(a.font and a.font.i)
+        indent = (a.alignment.indent or 0) if a.alignment else 0
+        if bold:
+            cur = Group(name); gs.groups.append(cur)
+        elif ital:
+            (cur or direct).parties[name] = signed(r)
+        elif indent == 0 or cur is None:
+            direct.parties[name] = signed(r)   # a ledger sitting straight under the main group
+            cur = None
+        else:
+            cur.unexpanded.append((name, signed(r)))
+    if not gs.groups:
+        return None  # no bold/italic tree: a plain list, read it by column names instead
+    if direct.parties:
+        gs.groups.append(direct)
+    return gs

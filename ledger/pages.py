@@ -264,7 +264,13 @@ class ImportPage(ctk.CTkFrame):
         if not path:
             return
         try:
-            self._show(path, self.app.ledger.import_opening_balances(path, cut), "opening balances")
+            scan = self.app.ledger.scan_balances(path)
+            if scan:  # Tally Group Summary: pick the sub-groups and parties that are creditors
+                d = GroupsDialog(self.app, scan, os.path.basename(path), cut)
+                self.app.wait_window(d)
+                if not d.ok:
+                    return
+            self._show(path, self.app.ledger.import_opening_balances(path, cut, scan=scan), "opening balances")
         except MappingError as e:
             toast(self.app, str(e), "bad", 9000)
 
@@ -307,10 +313,10 @@ class _Modal(ctk.CTkToplevel):
 class PartiesDialog(_Modal):
     """Tick the parties whose vouchers of this type count."""
 
-    def __init__(self, master, entry):
+    def __init__(self, master, entry, question=None, counts=True):
         super().__init__(master, f"Parties: {entry['type']}", "560x560")
         self.entry = entry
-        ctk.CTkLabel(self, text=f"Which parties' {entry['type']} vouchers go to the ledger?",
+        ctk.CTkLabel(self, text=question or f"Which parties' {entry['type']} vouchers go to the ledger?",
                      font=T.font(14, "bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 8))
         bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", padx=18)
         button(bar, "All", lambda: self._all(True), primary=False, width=70).pack(side="left")
@@ -320,7 +326,8 @@ class PartiesDialog(_Modal):
         self.vars = {}
         for name, (n, amt) in sorted(entry["parties"].items(), key=lambda kv: kv[0].lower()):
             v = ctk.BooleanVar(value=name not in entry["excluded"])
-            ctk.CTkCheckBox(box, text=f"{name}   ·   {n} vch   ·   {T.money(amt)}", variable=v, font=T.font(12),
+            amt_txt = T.money(abs(amt)) + ("" if counts else (" Cr" if amt >= 0 else " Dr"))
+            ctk.CTkCheckBox(box, text=f"{name}   ·   {n} vch   ·   {amt_txt}" if counts else f"{name}   ·   {amt_txt}", variable=v, font=T.font(12),
                             border_color=T.EDGE, fg_color=T.ACCENT).pack(anchor="w", pady=3, padx=6)
             self.vars[name] = v
         foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=(0, 16))
@@ -387,6 +394,78 @@ class VoucherTypesDialog(_Modal):
 
     def _parties(self, e):
         d = PartiesDialog(self, e)
+        self.wait_window(d)
+        self.grab_set()
+        self._label(e)
+
+    def _go(self):
+        self.ok = True
+        self.destroy()
+
+
+class GroupsDialog(_Modal):
+    """Group Summary import: tick the sub-groups that are real creditors (IP patients' deposits,
+    salaries payable etc. are not), untick single parties, see what the file doesn't itemise."""
+
+    def __init__(self, master, scan, filename, cutoff):
+        super().__init__(master, "Sub-groups in this file", "900x560")
+        self.scan, self.ok = scan, False
+        ctk.CTkLabel(self, text=f"Which parts of {scan['root'].title() or 'the group'} are creditors?",
+                     font=T.font(16, "bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 0))
+        asat = scan["as_at"]
+        same = asat == cutoff
+        note = (f"{filename}  ·  {scan['label']} as at {asat:%d-%b-%Y}" if asat else f"{filename}  ·  {scan['label']}")
+        if asat and not same:
+            note += f"  ·  your cut-off is {cutoff:%d-%b-%Y}: change one so they match"
+        ctk.CTkLabel(self, text=note, font=T.font(12), text_color=T.MUTED if same or not asat else T.WARN,
+                     wraplength=860, justify="left").pack(anchor="w", padx=18, pady=(2, 10))
+        grid = ctk.CTkScrollableFrame(self, fg_color=T.NAVY_CARD, corner_radius=12)
+        grid.pack(fill="both", expand=True, padx=18)
+        for c, (h, w) in enumerate((("Sub-group", 300), ("Parties", 70), ("Net balance", 170), ("", 170))):
+            ctk.CTkLabel(grid, text=h, font=T.font(11, "bold"), text_color=T.MUTED, width=w,
+                         anchor="e" if c in (1, 2) else "w").grid(row=0, column=c, padx=6, pady=(6, 4), sticky="w")
+        self.pbtn, i = {}, 1
+        for e in scan["groups"]:
+            var = ctk.BooleanVar(value=e["on"])
+            ctk.CTkCheckBox(grid, text=e["type"], variable=var, font=T.font(12, "bold"), width=300,
+                            border_color=T.EDGE, fg_color=T.ACCENT,
+                            command=lambda e=e, v=var: self._toggle(e, v)).grid(row=i, column=0, padx=6, pady=4, sticky="w")
+            ctk.CTkLabel(grid, text=f"{e['count']:,}", font=T.font(12), width=70, anchor="e").grid(row=i, column=1, padx=6)
+            amt = e["amount"]
+            ctk.CTkLabel(grid, text=f"{T.money(abs(amt))} {'Cr' if amt >= 0 else 'Dr'}", font=T.font(12), width=170,
+                         anchor="e").grid(row=i, column=2, padx=6)
+            b = button(grid, "", lambda e=e: self._parties(e), primary=False, width=170)
+            b.grid(row=i, column=3, padx=6, pady=4)
+            self.pbtn[e["type"]] = b
+            self._label(e)
+            i += 1
+            for sub, a in e["unexpanded"]:
+                ctk.CTkLabel(grid, text=f"      ↳ {sub}: {T.money(abs(a))} not itemised in this file",
+                             font=T.font(11), text_color=T.WARN, anchor="w").grid(row=i, column=0, columnspan=4,
+                                                                                  padx=6, sticky="w")
+                i += 1
+        if any(e["unexpanded"] for e in scan["groups"]):
+            ctk.CTkLabel(self, text="Amber lines are sub-groups Tally exported as one total, without their parties. "
+                         "In Tally press F12 (Configure), set \"Expand all levels in Detailed format\" to Yes, and export again.",
+                         font=T.font(11), text_color=T.WARN, wraplength=860, justify="left").pack(anchor="w", padx=18, pady=(8, 0))
+        foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=14)
+        ctk.CTkLabel(foot, text="Your choices are remembered for the next file.", font=T.font(11),
+                     text_color=T.MUTED).pack(side="left")
+        button(foot, "Import", self._go, width=120).pack(side="right")
+        button(foot, "Cancel", self.destroy, primary=False, width=100).pack(side="right", padx=8)
+
+    def _toggle(self, e, v):
+        e["on"] = bool(v.get())
+        self._label(e)
+
+    def _label(self, e):
+        n = e["count"]; keep = n - len(e["excluded"])
+        on = e["on"] and n > 0
+        self.pbtn[e["type"]].configure(text=(f"All {n} parties" if keep == n else f"{keep} of {n} parties") if on else "n/a",
+                                       state="normal" if on else "disabled")
+
+    def _parties(self, e):
+        d = PartiesDialog(self, e, question=f"Which parties in {e['type']} are creditors?", counts=False)
         self.wait_window(d)
         self.grab_set()
         self._label(e)
