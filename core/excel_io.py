@@ -25,19 +25,28 @@ def _norm(s) -> str:
     return re.sub(r"[^a-z0-9]", "", str(s).lower())
 
 
+def read_raw(path) -> pd.DataFrame:
+    """Tally often saves real .xlsx content under a .xls name; pick the engine by content."""
+    with open(path, "rb") as fh:
+        zipped = fh.read(2) == b"PK"
+    return pd.read_excel(path, header=None, dtype=object, engine="openpyxl" if zipped else None)
+
+
 def read_mapped(path, fields: dict, scan_rows: int = 30) -> pd.DataFrame:
     """fields = {"creditor": {"aliases": [...], "required": true}, ...}
     Returns a DataFrame with exactly the canonical field names as columns, plus 'excel_row'."""
-    raw = pd.read_excel(path, header=None, dtype=object)
-    wanted = {f: {_norm(a) for a in spec["aliases"]} for f, spec in fields.items()}
+    raw = read_raw(path)
+    wanted = {f: [_norm(a) for a in spec["aliases"]] for f, spec in fields.items()}
     required = [f for f, spec in fields.items() if spec.get("required", True)]
 
     for r in range(min(scan_rows, len(raw))):
         cells = [_norm(c) for c in raw.iloc[r].tolist()]
         found = {}
         for f, names in wanted.items():
-            for ci, c in enumerate(cells):
-                if c and c in names and ci not in found.values():
+            # Alias order is priority: "Supplier Invoice No" beats "Vch No." when both exist.
+            for a in names:
+                ci = next((i for i, c in enumerate(cells) if c == a and i not in found.values()), None)
+                if ci is not None:
                     found[f] = ci
                     break
         if all(f in found for f in required):

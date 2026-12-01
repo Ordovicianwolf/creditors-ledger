@@ -14,6 +14,12 @@ an **Unallocated** bucket until you tie it to invoices.
 3. **Allocate** → pick a payment → *Apply FIFO suggestion* (oldest invoice first) or select an invoice and allocate any amount (partial is fine). *Undo* puts the payment back in Unallocated. **Overview** has *Auto-allocate all (FIFO)*.
 4. **Statement** and **Age analysis** → *Export to Excel*.
 
+**New bills after the cut-off:** the same button takes a Tally voucher register (e.g. Purchases ledger,
+Vch Type = Tax Invoice, exported to Excel; `.xls` files from Tally are fine). Purchase vouchers load as
+bills, a Debit Note reduces the bill with the same number, Journals and cash vouchers are listed as
+skipped. Bill number = *Supplier Invoice No.* if that column is exported, otherwise *Vch No.*
+Educational Tally hides most dates ("Educational"), so those rows are skipped until you use a licensed copy.
+
 Re-importing the same file is safe: existing invoices/payments are skipped.
 
 ## Different Excel layout?

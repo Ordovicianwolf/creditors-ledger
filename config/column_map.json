@@ -1,15 +1,104 @@
 {
-  "_help": "Header names the importer accepts for each field. Matching ignores case, spaces and punctuation. Add your own export's header text to the list; title rows above the header are skipped automatically.",
+  "_help": "Header names the importer accepts for each field. Matching ignores case, spaces and punctuation. Add your own export's header text to the list; title rows above the header are skipped automatically. Order matters: the first alias found wins. Voucher registers: only purchase-type vouchers load as bills; Debit Notes reduce the bill with the same number; Journals and cash vouchers are listed as skipped.",
   "invoices": {
-    "creditor":   {"aliases": ["Party's Name", "Party Name", "Ledger Name", "Creditor", "Supplier", "Vendor"]},
-    "invoice_no": {"aliases": ["Ref. No.", "Ref No", "Bill No", "Invoice No", "Invoice Number", "Bill Ref"]},
-    "date":       {"aliases": ["Date", "Bill Date", "Invoice Date"]},
-    "amount":     {"aliases": ["Pending Amount", "Pending Amt", "Opening Amount", "Outstanding", "Amount", "Balance"]}
+    "creditor": {
+      "aliases": [
+        "Party's Name",
+        "Party Name",
+        "Ledger Name",
+        "Creditor",
+        "Supplier",
+        "Vendor",
+        "Particulars"
+      ]
+    },
+    "invoice_no": {
+      "aliases": [
+        "Supplier Invoice No.",
+        "Supplier Inv No",
+        "Supplier Invoice Number",
+        "Ref. No.",
+        "Ref No",
+        "Bill No",
+        "Invoice No",
+        "Invoice Number",
+        "Bill Ref",
+        "Vch No.",
+        "Voucher No"
+      ]
+    },
+    "date": {
+      "aliases": [
+        "Date",
+        "Bill Date",
+        "Invoice Date"
+      ]
+    },
+    "amount": {
+      "aliases": [
+        "Pending Amount",
+        "Pending Amt",
+        "Opening Amount",
+        "Outstanding",
+        "Amount",
+        "Balance",
+        "Gross Total",
+        "Debit Amount",
+        "Debit"
+      ]
+    },
+    "credit": {
+      "aliases": [
+        "Credit Amount",
+        "Credit"
+      ],
+      "required": false
+    },
+    "vch_type": {
+      "aliases": [
+        "Vch Type",
+        "Voucher Type"
+      ],
+      "required": false
+    }
   },
   "payments": {
-    "creditor":   {"aliases": ["Particulars", "Party's Name", "Party Name", "Ledger Name", "Creditor", "Supplier", "Payee"]},
-    "date":       {"aliases": ["Date", "Payment Date", "Voucher Date"]},
-    "amount":     {"aliases": ["Debit Amount", "Debit", "Amount", "Paid Amount"]},
-    "reference":  {"aliases": ["Vch No.", "Voucher No", "Reference", "Ref", "Cheque No", "Instrument No"], "required": false}
+    "creditor": {
+      "aliases": [
+        "Particulars",
+        "Party's Name",
+        "Party Name",
+        "Ledger Name",
+        "Creditor",
+        "Supplier",
+        "Payee"
+      ]
+    },
+    "date": {
+      "aliases": [
+        "Date",
+        "Payment Date",
+        "Voucher Date"
+      ]
+    },
+    "amount": {
+      "aliases": [
+        "Debit Amount",
+        "Debit",
+        "Amount",
+        "Paid Amount"
+      ]
+    },
+    "reference": {
+      "aliases": [
+        "Vch No.",
+        "Voucher No",
+        "Reference",
+        "Ref",
+        "Cheque No",
+        "Instrument No"
+      ],
+      "required": false
+    }
   }
 }

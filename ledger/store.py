@@ -59,10 +59,13 @@ def _key(name):
 @dataclass
 class ImportResult:
     added: int = 0
+    reduced: int = 0  # bills cut down by a debit note
     skipped: list = field(default_factory=list)  # (excel_row, reason)
 
     def summary(self, what):
         s = f"{self.added} {what} imported"
+        if self.reduced:
+            s += f", {self.reduced} reduced by debit notes"
         if self.skipped:
             s += f", {len(self.skipped)} rows skipped"
         return s
@@ -107,10 +110,33 @@ class Ledger:
         return self.con.execute("INSERT INTO imports(kind, filename, at) VALUES(?,?,?)",
                                 (kind, str(path), datetime.now().isoformat(timespec="seconds"))).lastrowid
 
+    @staticmethod
+    def _vch_kind(vtype):
+        """Classify a Tally voucher type. None/blank = report without a type column (Bills Payable)."""
+        t = "" if vtype is None or str(vtype) == "nan" else str(vtype).lower()
+        if not t:
+            return "bill"
+        if "debit note" in t:
+            return "debit_note"
+        if "purchase" in t or "tax invoice" in t or t in ("bill", "bills"):
+            return "bill"
+        return "other"
+
+    @staticmethod
+    def _ref(v):
+        if v is None or str(v).strip() in ("", "nan"):
+            return None
+        v = str(v).strip()
+        return v[:-2] if v.endswith(".0") else v
+
     def import_invoices(self, path, cutoff: date) -> ImportResult:
-        """Outstanding invoices as at the cut-off become opening balances."""
+        """Invoices dated on/before the cut-off become opening balances, later ones are bills.
+        Works with Bills Payable (pending amounts) and with a Tally voucher register
+        (purchase vouchers load as bills, Debit Notes reduce the bill with the same number,
+        anything else is listed as skipped)."""
         df = read_mapped(path, self.map["invoices"])
         res = ImportResult()
+        notes = []  # debit notes, applied after all bills in the file are in
         with self.con:
             self.set("cutoff", cutoff.isoformat())
             imp = self._new_import("invoices", path)
@@ -119,16 +145,21 @@ class Ledger:
                 name = r["creditor"]
                 if name is None or str(name).strip() == "" or str(name).lower() in ("nan", "grand total", "total"):
                     continue  # blank / Tally total lines: not worth reporting
-                d, amt, no = parse_date(r["date"]), parse_amount(r["amount"]), r["invoice_no"]
+                kind_v = self._vch_kind(r.get("vch_type"))
+                if kind_v == "other":
+                    res.skipped.append((row, f"{r['vch_type']} voucher: not a supplier bill")); continue
+                d, no = parse_date(r["date"]), self._ref(r["invoice_no"])
+                amt = parse_amount(r["credit"] if kind_v == "debit_note" else r["amount"])
                 if d is None:
-                    res.skipped.append((row, "date not readable")); continue
+                    why = "date hidden by Educational Tally" if str(r["date"]).strip().lower() == "educational" \
+                        else "date not readable"
+                    res.skipped.append((row, why)); continue
                 if not amt:
                     res.skipped.append((row, "amount missing or zero")); continue
-                if no is None or str(no).strip() in ("", "nan"):
+                if no is None:
                     res.skipped.append((row, "invoice number missing")); continue
-                no = str(no).strip()
-                if no.endswith(".0"):
-                    no = no[:-2]
+                if kind_v == "debit_note":
+                    notes.append((row, name, no, amt)); continue
                 cid = self.creditor_id(name)
                 kind = "opening" if d <= cutoff else "bill"
                 try:
@@ -137,6 +168,17 @@ class Ledger:
                     res.added += 1
                 except Exception:
                     res.skipped.append((row, f"invoice {no} already loaded for {name}"))
+            for row, name, no, amt in notes:
+                cid = self.creditor_id(name, create=False)
+                inv = cid and self.con.execute(
+                    f"SELECT * FROM ({self._INV}) WHERE creditor_id=? AND inv_no=?", (cid, no)).fetchone()
+                if not inv:
+                    res.skipped.append((row, f"debit note {no}: no bill {no} loaded for {name}")); continue
+                if m2c(amt) >= inv["amount"] or m2c(amt) > inv["outstanding"]:
+                    res.skipped.append((row, f"debit note {no} ({amt:,.2f}) is not less than what is left on bill {no}"))
+                    continue
+                self.con.execute("UPDATE invoices SET amount = amount - ? WHERE id=?", (m2c(amt), inv["id"]))
+                res.reduced += 1
             self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
         return res
 
