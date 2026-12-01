@@ -65,3 +65,25 @@ def test_supplier_invoice_no_beats_vch_no(tmp_path):
     lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
     lg.import_invoices(f, date(2024, 12, 31))
     assert [i["inv_no"] for i in lg.invoices()] == ["AP-9001", "AP-9002"]
+
+
+def test_voucher_choices_are_asked_and_remembered(tmp_path):
+    f = tmp_path / "register.xls"
+    make_register(f)
+    lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
+    scan = {o["type"]: o for o in lg.scan_register(f)}
+    assert scan["Journal"]["treatment"] == "bill" and scan["Journal"]["excluded"] == ["IDDA IMPREST A/C"]
+    assert scan["Petty Cash Payment"]["treatment"] == "cash" and scan["Debit Note"]["treatment"] == "debit_note"
+    assert scan["Tax Invoice (Purchase)"]["count"] == 3
+    scan["Journal"]["treatment"] = "skip"                        # this firm's journals are not bills
+    scan["Tax Invoice (Purchase)"]["excluded"] = ["Beta Labs"]   # and leave Beta's invoices out
+    res = lg.import_invoices(f, date(2024, 12, 31), scan=list(scan.values()))
+    assert {i["inv_no"] for i in lg.invoices()} == {"INV/1"}
+    assert res.added == 1
+    again = {o["type"]: o for o in lg.scan_register(f)}          # remembered for next time
+    assert again["Journal"]["treatment"] == "skip" and again["Tax Invoice (Purchase)"]["excluded"] == ["Beta Labs"]
+
+
+def test_bills_payable_has_no_voucher_types(tmp_path):
+    lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
+    assert lg.scan_register(ROOT / "samples" / "Tally_Bills_Payable_30-Jun-2026.xlsx") == []

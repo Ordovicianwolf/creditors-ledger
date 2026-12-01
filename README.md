@@ -14,13 +14,13 @@ an **Unallocated** bucket until you tie it to invoices.
 3. **Allocate** → pick a payment → *Apply FIFO suggestion* (oldest invoice first) or select an invoice and allocate any amount (partial is fine). *Undo* puts the payment back in Unallocated. **Overview** has *Auto-allocate all (FIFO)*.
 4. **Statement** and **Age analysis** → *Export to Excel*.
 
-**New bills after the cut-off:** the same button takes a Tally voucher register (e.g. Purchases ledger,
-Vch Type = Tax Invoice, exported to Excel; `.xls` files from Tally are fine). Purchase vouchers load as
-bills, and so do Journals to a supplier (journals to imprest/cash/bank/salary are skipped). A Debit
-Note goes in as a credit "DN <no>" and is knocked off the bill with the same number; with no such bill
-it waits in Unallocated. Cash vouchers are skipped, and flagged "CHECK" if posted to a party instead of
-cash/bank. Word lists: `voucher_rules` in `config/column_map.json`. Bill number = *Supplier Invoice No.* if that column is exported, otherwise *Vch No.*
-Educational Tally hides most dates ("Educational"), so those rows are skipped until you use a licensed copy.
+**New bills after the cut-off:** the same button takes a Tally voucher register (e.g. Purchases ledger
+exported to Excel; `.xls` files from Tally are fine). A pop-up lists the voucher types in the file with
+counts and totals, and you say what each is: **Bill**, **Debit note** (knocked off the bill with the same
+number, or left in Unallocated if there is none), **Cash** (skipped; flagged "CHECK" if posted to a party
+instead of cash/bank) or **Skip**, and which parties count. Choices are remembered for the next file.
+Bill number = *Supplier Invoice No.* if exported, otherwise *Vch No.* Educational Tally hides most dates
+("Educational"), so those rows are skipped until you use a licensed copy.
 
 Re-importing the same file is safe: existing invoices/payments are skipped.
 

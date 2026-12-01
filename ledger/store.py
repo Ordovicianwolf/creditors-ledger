@@ -4,6 +4,7 @@ Money is stored as integer cents so allocations always add up exactly.
 Balance sign: positive = we owe the creditor. Payments not yet tied to an invoice sit in
 the Unallocated bucket (this is what Tally silently turns into 'advances').
 """
+import json
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -113,21 +114,20 @@ class Ledger:
         return self.con.execute("INSERT INTO imports(kind, filename, at) VALUES(?,?,?)",
                                 (kind, str(path), datetime.now().isoformat(timespec="seconds"))).lastrowid
 
+    # ---------- voucher registers ----------
+    TREATMENTS = {"bill": "Bill", "debit_note": "Debit note", "cash": "Cash (skip)", "skip": "Skip"}
+
     @staticmethod
-    def _vch_kind(vtype):
-        """Classify a Tally voucher type. None/blank = report without a type column (Bills Payable)."""
-        t = "" if vtype is None or str(vtype) == "nan" else str(vtype).lower()
-        if not t:
-            return "bill"
+    def _vch_guess(vtype):
+        """First guess at what a Tally voucher type means; the user confirms it on import."""
+        t = str(vtype).lower()
         if "debit note" in t:
             return "debit_note"
-        if "journal" in t:
-            return "journal"
         if "cash" in t or "payment" in t or "receipt" in t or "contra" in t:
             return "cash"
-        if "purchase" in t or "tax invoice" in t or t in ("bill", "bills"):
+        if "purchase" in t or "tax invoice" in t or "journal" in t or t in ("bill", "bills"):
             return "bill"
-        return "other"
+        return "skip"
 
     @staticmethod
     def _ref(v):
@@ -136,40 +136,86 @@ class Ledger:
         v = str(v).strip()
         return v[:-2] if v.endswith(".0") else v
 
-    def import_invoices(self, path, cutoff: date) -> ImportResult:
-        """Invoices dated on/before the cut-off become opening balances, later ones are bills.
-        Works with Bills Payable (pending amounts) and with a Tally voucher register
-        (purchase vouchers load as bills, Debit Notes reduce the bill with the same number,
-        anything else is listed as skipped)."""
+    @staticmethod
+    def _blank(v):
+        return v is None or str(v).strip() == "" or str(v).lower() in ("nan", "grand total", "total")
+
+    def scan_register(self, path):
+        """Voucher types in a register file with counts, totals and parties, plus the suggested
+        treatment (last choice for this type if there is one, else a guess). [] for a file
+        without a voucher-type column, e.g. Bills Payable."""
         df = read_mapped(path, self.map["invoices"])
+        if df["vch_type"].isna().all():
+            return []
+        saved = json.loads(self.get("voucher_choices", "{}"))
+        words = self.map.get("voucher_rules", {}).get("journal_skip_words", [])
+        out = {}
+        for r in df.to_dict("records"):
+            if self._blank(r["creditor"]) or self._blank(r["vch_type"]):
+                continue
+            t, name = str(r["vch_type"]).strip(), " ".join(str(r["creditor"]).split())
+            amt = parse_amount(r["amount"]) or parse_amount(r["credit"]) or 0
+            o = out.setdefault(t, {"type": t, "count": 0, "amount": 0.0, "parties": {}})
+            o["count"] += 1; o["amount"] += amt
+            pc = o["parties"].setdefault(name, [0, 0.0]); pc[0] += 1; pc[1] += amt
+        for t, o in out.items():
+            prev = saved.get(t)
+            o["treatment"] = prev["treatment"] if prev else self._vch_guess(t)
+            if prev:
+                o["excluded"] = sorted(p for p in o["parties"] if _key(p) in set(prev.get("excluded", [])))
+            elif "journal" in t.lower():  # journals often hit imprest/cash/bank: leave those out by default
+                o["excluded"] = sorted(p for p in o["parties"] if any(w in p.lower() for w in words))
+            else:
+                o["excluded"] = []
+        return sorted(out.values(), key=lambda o: -o["count"])
+
+    def save_voucher_choices(self, scan):
+        saved = json.loads(self.get("voucher_choices", "{}"))
+        for o in scan:
+            saved[o["type"]] = {"treatment": o["treatment"], "excluded": sorted(_key(p) for p in o["excluded"])}
+        self.set("voucher_choices", json.dumps(saved))
+
+    def import_invoices(self, path, cutoff: date, scan=None) -> ImportResult:
+        """Invoices dated on/before the cut-off become opening balances, later ones are bills.
+        Bills Payable: every row is a bill. Voucher register: `scan` (from scan_register, edited
+        by the user) says per voucher type whether it is a bill, a debit note, cash or skipped,
+        and which parties to leave out. Debit notes go in as credits "DN <no>" and are knocked
+        off the bill with the same number."""
+        df = read_mapped(path, self.map["invoices"])
+        if scan is None:
+            scan = self.scan_register(path)
+        rule = {o["type"]: (o["treatment"], {_key(p) for p in o["excluded"]}) for o in scan}
+        if scan:
+            self.save_voucher_choices(scan)
+        cash_words = self.map.get("voucher_rules", {}).get("cash_ledger_words", [])
         res = ImportResult()
         notes = []  # debit notes, applied after all bills in the file are in
-        rules = self.map.get("voucher_rules", {})
-        notes_dates = {}
         with self.con:
             self.set("cutoff", cutoff.isoformat())
             imp = self._new_import("invoices", path)
             for r in df.to_dict("records"):
                 row = r["excel_row"]
                 name = r["creditor"]
-                if name is None or str(name).strip() == "" or str(name).lower() in ("nan", "grand total", "total"):
+                if self._blank(name):
                     continue  # blank / Tally total lines: not worth reporting
-                kind_v = self._vch_kind(r.get("vch_type"))
-                lname = str(name).lower()
-                if kind_v == "cash":
-                    if any(w in lname for w in rules.get("cash_ledger_words", [])):
-                        res.skipped.append((row, f"{r['vch_type']}: cash purchase, not on a supplier"))
-                    else:
-                        res.skipped.append((row, f"CHECK: {r['vch_type']} posted to {name}, not to cash/bank"))
-                    continue
-                if kind_v == "journal":
-                    if any(w in lname for w in rules.get("journal_skip_words", [])):
-                        res.skipped.append((row, f"Journal to {name}: not a supplier")); continue
-                    kind_v = "bill"
-                if kind_v == "other":
-                    res.skipped.append((row, f"{r['vch_type']} voucher: not a supplier bill")); continue
+                treat = "bill"
+                if rule and not self._blank(r["vch_type"]):
+                    vt = str(r["vch_type"]).strip()
+                    treat, excluded = rule.get(vt, ("skip", set()))
+                    if treat == "cash":
+                        if any(w in str(name).lower() for w in cash_words):
+                            res.skipped.append((row, f"{vt}: cash purchase, not on a supplier"))
+                        else:
+                            res.skipped.append((row, f"CHECK: {vt} posted to {name}, not to cash/bank"))
+                        continue
+                    if treat == "skip":
+                        res.skipped.append((row, f"{vt}: skipped as you chose")); continue
+                    if _key(name) in excluded:
+                        res.skipped.append((row, f"{vt} to {name}: party left out as you chose")); continue
                 d, no = parse_date(r["date"]), self._ref(r["invoice_no"])
-                amt = parse_amount(r["credit"] if kind_v == "debit_note" else r["amount"])
+                amt = parse_amount(r["credit"] if treat == "debit_note" else r["amount"])
+                if treat == "debit_note" and not amt:
+                    amt = parse_amount(r["amount"])
                 if d is None:
                     why = "date hidden by Educational Tally" if str(r["date"]).strip().lower() == "educational" \
                         else "date not readable"
@@ -178,8 +224,8 @@ class Ledger:
                     res.skipped.append((row, "amount missing or zero")); continue
                 if no is None:
                     res.skipped.append((row, "invoice number missing")); continue
-                if kind_v == "debit_note":
-                    notes.append((row, name, no, amt)); notes_dates[row] = d; continue
+                if treat == "debit_note":
+                    notes.append((row, name, no, amt, d)); continue
                 cid = self.creditor_id(name)
                 kind = "opening" if d <= cutoff else "bill"
                 try:
@@ -188,15 +234,13 @@ class Ledger:
                     res.added += 1
                 except Exception:
                     res.skipped.append((row, f"invoice {no} already loaded for {name}"))
-            # Debit notes go in as credits (ref "DN <no>") so a re-import can't count them twice,
-            # then knock off the bill with the same number when there is room on it.
+            # Credits, so a re-import can't count a debit note twice; knocked off the same-numbered bill.
             now = datetime.now().isoformat(timespec="seconds")
-            for row, name, no, amt in notes:
+            for row, name, no, amt, d in notes:
                 cid, cents = self.creditor_id(name), m2c(amt)
                 try:
                     pid = self.con.execute("INSERT INTO payments(creditor_id,pay_date,amount,reference,import_id)"
-                                           " VALUES(?,?,?,?,?)",
-                                           (cid, notes_dates[row].isoformat(), cents, f"DN {no}", imp)).lastrowid
+                                           " VALUES(?,?,?,?,?)", (cid, d.isoformat(), cents, f"DN {no}", imp)).lastrowid
                 except Exception:
                     res.skipped.append((row, f"debit note {no} already loaded for {name}")); continue
                 inv = self.con.execute(f"SELECT * FROM ({self._INV}) WHERE creditor_id=? AND inv_no=?",

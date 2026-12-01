@@ -27,6 +27,8 @@ def _norm(s) -> str:
 
 def read_raw(path) -> pd.DataFrame:
     """Tally often saves real .xlsx content under a .xls name; pick the engine by content."""
+    if str(path).lower().endswith(".csv"):
+        return pd.read_csv(path, header=None, dtype=object, encoding_errors="replace")
     with open(path, "rb") as fh:
         zipped = fh.read(2) == b"PK"
     return pd.read_excel(path, header=None, dtype=object, engine="openpyxl" if zipped else None)

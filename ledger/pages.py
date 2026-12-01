@@ -13,7 +13,7 @@ from core.excel_io import MappingError, export, parse_date
 from core.paths import config_file
 from core.widgets import DataTable, Kpi, button, page_header, toast
 
-from .store import AGE_BUCKETS, c2m, m2c
+from .store import AGE_BUCKETS, Ledger, c2m, m2c
 
 
 def _d(iso):
@@ -167,7 +167,14 @@ class ImportPage(ctk.CTkFrame):
         self.hist.load(rows)
 
     def _pick(self):
-        return filedialog.askopenfilename(parent=self.app, filetypes=[("Excel", "*.xlsx *.xls")])
+        # Start where the last file came from; Tally exports often sit in its own install folder.
+        start = self.app.ledger.get("last_import_dir") or ""
+        path = filedialog.askopenfilename(
+            parent=self.app, initialdir=start if start and os.path.isdir(start) else None,
+            filetypes=[("Excel or CSV", "*.xlsx *.xls *.XLSX *.XLS *.csv *.CSV"), ("All files", "*.*")])
+        if path:
+            self.app.ledger.set("last_import_dir", os.path.dirname(path))
+        return path
 
     def _show(self, path, res, what):
         self.log.load([{"file": os.path.basename(path), "row": str(r), "reason": why, "_tag": "warn"}
@@ -183,7 +190,13 @@ class ImportPage(ctk.CTkFrame):
         if not path:
             return
         try:
-            self._show(path, self.app.ledger.import_invoices(path, cut), "invoices")
+            scan = self.app.ledger.scan_register(path)
+            if scan:  # voucher register: ask what each voucher type is
+                d = VoucherTypesDialog(self.app, scan, os.path.basename(path))
+                self.app.wait_window(d)
+                if not d.ok:
+                    return
+            self._show(path, self.app.ledger.import_invoices(path, cut, scan=scan), "invoices")
         except MappingError as e:
             toast(self.app, str(e), "bad", 9000)
 
@@ -205,6 +218,114 @@ class ImportPage(ctk.CTkFrame):
             self.app.ledger.reset()
             toast(self.app, "All data deleted.", "warn")
             self.refresh()
+
+
+# ------------------------------------------------------------------ Voucher types pop-up
+class _Modal(ctk.CTkToplevel):
+    def __init__(self, master, title, size):
+        super().__init__(master, fg_color=T.NAVY_BG)
+        self.title(title)
+        self.geometry(size)
+        self.transient(master)
+        self.after(50, self._grab)  # grab after the window is visible (Windows needs this)
+
+    def _grab(self):
+        try:
+            self.grab_set(); self.focus_force()
+        except Exception:
+            pass
+
+
+class PartiesDialog(_Modal):
+    """Tick the parties whose vouchers of this type count."""
+
+    def __init__(self, master, entry):
+        super().__init__(master, f"Parties: {entry['type']}", "560x560")
+        self.entry = entry
+        ctk.CTkLabel(self, text=f"Which parties' {entry['type']} vouchers go to the ledger?",
+                     font=T.font(14, "bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 8))
+        bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", padx=18)
+        button(bar, "All", lambda: self._all(True), primary=False, width=70).pack(side="left")
+        button(bar, "None", lambda: self._all(False), primary=False, width=70).pack(side="left", padx=8)
+        box = ctk.CTkScrollableFrame(self, fg_color=T.NAVY_CARD, corner_radius=12)
+        box.pack(fill="both", expand=True, padx=18, pady=10)
+        self.vars = {}
+        for name, (n, amt) in sorted(entry["parties"].items(), key=lambda kv: kv[0].lower()):
+            v = ctk.BooleanVar(value=name not in entry["excluded"])
+            ctk.CTkCheckBox(box, text=f"{name}   ·   {n} vch   ·   {T.money(amt)}", variable=v, font=T.font(12),
+                            border_color=T.EDGE, fg_color=T.ACCENT).pack(anchor="w", pady=3, padx=6)
+            self.vars[name] = v
+        foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=(0, 16))
+        button(foot, "Done", self._done, width=110).pack(side="right")
+
+    def _all(self, on):
+        for v in self.vars.values():
+            v.set(on)
+
+    def _done(self):
+        self.entry["excluded"] = sorted(n for n, v in self.vars.items() if not v.get())
+        self.destroy()
+
+
+class VoucherTypesDialog(_Modal):
+    """Shown when the Excel file is a voucher register: the user says what each voucher type is.
+    Firms book differently (some put purchases through Journals, others make their own types),
+    so nothing is assumed. Choices are pre-filled from last time and saved on import."""
+
+    LABELS = list(Ledger.TREATMENTS.values())
+
+    def __init__(self, master, scan, filename):
+        super().__init__(master, "Voucher types in this file", "860x520")
+        self.scan, self.ok = scan, False
+        ctk.CTkLabel(self, text="What is each voucher type?", font=T.font(16, "bold"),
+                     text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 0))
+        ctk.CTkLabel(self, text=f"{filename}  ·  Bill = owed to the party.  Debit note = knocks off the bill with "
+                     "the same number.  Cash = paid on the spot, never on a supplier (flagged if it is).",
+                     font=T.font(12), text_color=T.MUTED, wraplength=820, justify="left").pack(anchor="w", padx=18, pady=(2, 10))
+        grid = ctk.CTkScrollableFrame(self, fg_color=T.NAVY_CARD, corner_radius=12)
+        grid.pack(fill="both", expand=True, padx=18)
+        for c, (h, w) in enumerate((("Voucher type", 230), ("Vouchers", 80), ("Amount", 150),
+                                    ("Treat as", 150), ("Parties", 170))):
+            ctk.CTkLabel(grid, text=h, font=T.font(11, "bold"), text_color=T.MUTED, width=w,
+                         anchor="e" if c in (1, 2) else "w").grid(row=0, column=c, padx=6, pady=(6, 4), sticky="w")
+        self.pbtn = {}
+        for i, e in enumerate(scan, start=1):
+            ctk.CTkLabel(grid, text=e["type"], font=T.font(12), text_color=T.TEXT, width=230, anchor="w").grid(row=i, column=0, padx=6, sticky="w")
+            ctk.CTkLabel(grid, text=f"{e['count']:,}", font=T.font(12), width=80, anchor="e").grid(row=i, column=1, padx=6)
+            ctk.CTkLabel(grid, text=T.money(e["amount"]), font=T.font(12), width=150, anchor="e").grid(row=i, column=2, padx=6)
+            var = ctk.StringVar(value=Ledger.TREATMENTS[e["treatment"]])
+            ctk.CTkOptionMenu(grid, values=self.LABELS, variable=var, width=150, height=30, font=T.font(12),
+                              fg_color=T.NAVY_CARD_2, button_color=T.EDGE, dropdown_fg_color=T.NAVY_CARD,
+                              command=lambda v, e=e: self._treat(e, v)).grid(row=i, column=3, padx=6, pady=4)
+            b = button(grid, "", lambda e=e: self._parties(e), primary=False, width=170)
+            b.grid(row=i, column=4, padx=6, pady=4)
+            self.pbtn[e["type"]] = b
+            self._label(e)
+        foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=14)
+        ctk.CTkLabel(foot, text="Your choices are remembered for the next file.", font=T.font(11),
+                     text_color=T.MUTED).pack(side="left")
+        button(foot, "Import", self._go, width=120).pack(side="right")
+        button(foot, "Cancel", self.destroy, primary=False, width=100).pack(side="right", padx=8)
+
+    def _treat(self, e, label):
+        e["treatment"] = next(k for k, v in Ledger.TREATMENTS.items() if v == label)
+        self._label(e)
+
+    def _label(self, e):
+        n = len(e["parties"]); keep = n - len(e["excluded"])
+        on = e["treatment"] in ("bill", "debit_note")
+        self.pbtn[e["type"]].configure(text=(f"All {n} parties" if keep == n else f"{keep} of {n} parties") if on else "n/a",
+                                       state="normal" if on else "disabled")
+
+    def _parties(self, e):
+        d = PartiesDialog(self, e)
+        self.wait_window(d)
+        self.grab_set()
+        self._label(e)
+
+    def _go(self):
+        self.ok = True
+        self.destroy()
 
 
 # ------------------------------------------------------------------ Allocate
