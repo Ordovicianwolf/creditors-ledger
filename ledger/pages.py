@@ -11,7 +11,7 @@ import pandas as pd
 from core import theme as T
 from core.excel_io import MappingError, export, parse_date
 from core.paths import config_file
-from core.widgets import DataTable, Kpi, button, page_header, toast
+from core.widgets import Card, DataTable, Kpi, button, page_header, toast
 
 from .store import AGE_BUCKETS, Ledger, c2m, m2c
 
@@ -128,7 +128,7 @@ class ImportPage(ctk.CTkFrame):
         page_header(self, "Import from Excel",
                     "Step 1: outstanding invoices at the cut-off become opening balances.  "
                     "Step 2: payments after the cut-off land in Unallocated.")
-        card = ctk.CTkFrame(self, fg_color=T.NAVY_CARD, corner_radius=14); card.pack(fill="x")
+        card = ctk.CTkFrame(self, fg_color=T.NAVY_CARD, corner_radius=14, border_width=1, border_color=T.EDGE); card.pack(fill="x")
         r1 = ctk.CTkFrame(card, fg_color="transparent"); r1.pack(fill="x", padx=18, pady=(16, 8))
         ctk.CTkLabel(r1, text="Cut-off date", font=T.font(12, "bold"), width=110, anchor="w").pack(side="left")
         cut = app.ledger.cutoff
@@ -145,15 +145,22 @@ class ImportPage(ctk.CTkFrame):
         button(r2, "Edit column names", lambda: _open_file(config_file("column_map.json")),
                primary=False, width=160).pack(side="right")
 
-        ctk.CTkLabel(self, text="Rows not imported", text_color=T.MUTED, font=T.font(12)).pack(anchor="w", pady=(16, 6))
-        self.log = DataTable(self, [("file", "File", 260, "w"), ("row", "Excel row", 80, "e"),
-                                    ("reason", "Reason", 520, "w")], height=6)
-        self.log.pack(fill="x")
-        ctk.CTkLabel(self, text="Import history", text_color=T.MUTED, font=T.font(12)).pack(anchor="w", pady=(16, 6))
-        self.hist = DataTable(self, [("at", "When", 160, "w"), ("kind", "Type", 100, "w"),
-                                     ("filename", "File", 420, "w"), ("added", "Added", 80, "e"),
-                                     ("skipped", "Skipped", 80, "e")], height=6)
-        self.hist.pack(fill="both", expand=True)
+        self.skip_card = Card(self, "Rows not imported", "Last import  ·  grouped by reason, every row, or all past imports")
+        self.skip_card.pack(fill="both", expand=True, pady=(14, 0))
+        self.view = ctk.StringVar(value="By reason")
+        ctk.CTkSegmentedButton(self.skip_card.actions, values=["By reason", "Every row", "History"], variable=self.view,
+                               command=lambda v: self._load_log(), font=T.font(12), height=30, width=300,
+                               selected_color=T.ACCENT, unselected_color=T.NAVY_CARD_2).pack(side="left")
+        button(self.skip_card.actions, "Export list", self._export_log, primary=False, width=110).pack(side="left", padx=(8, 0))
+        self.log = DataTable(self.skip_card.body, [("reason", "Reason", 380, "w"), ("rows", "Rows", 80, "e"),
+                                                   ("where", "Excel rows", 300, "w")], height=8,
+                             empty="Nothing skipped. Every row of the last file went in.")
+        self.log.pack(fill="both", expand=True)
+        self.skipped, self.skipped_file = [], ""
+        self.after(10, self._load_log)
+        self.hist = DataTable(self.skip_card.body, [("at", "When", 150, "w"), ("filename", "File", 420, "w"),
+                                                    ("added", "Added", 90, "e"), ("skipped", "Skipped", 90, "e")],
+                              height=8, empty="No files imported yet.")
         footer = ctk.CTkFrame(self, fg_color="transparent"); footer.pack(fill="x", pady=(10, 0))
         button(footer, "Start over (delete all data)", self.reset, primary=False, width=220).pack(side="right")
         self.refresh()
@@ -163,7 +170,9 @@ class ImportPage(ctk.CTkFrame):
         for r in rows:
             r["filename"] = os.path.basename(r["filename"] or "")
             r["at"] = r["at"].replace("T", " ")
-            r["added"] = str(r["added"]); r["skipped"] = str(r["skipped"])
+            r["at"] = r["at"][:16]
+            r["filename"] = f"{r['filename']}  ({r['kind']})"
+            r["added"] = f"{r['added'] or 0:,}"; r["skipped"] = f"{r['skipped'] or 0:,}"
         self.hist.load(rows)
 
     def _pick(self):
@@ -176,9 +185,51 @@ class ImportPage(ctk.CTkFrame):
             self.app.ledger.set("last_import_dir", os.path.dirname(path))
         return path
 
+    @staticmethod
+    def _reason_group(why):
+        """Collapse per-row detail (invoice no., party) so 1,000 similar rows become one line."""
+        if why.startswith("CHECK"):
+            return why
+        for pre, label in (("invoice ", "Invoice already loaded"), ("debit note ", "Debit note already loaded"),
+                           ("duplicate payment", "Duplicate payment")):
+            if why.startswith(pre) and ("already" in why or pre == "duplicate payment"):
+                return label
+        if " to " in why and why.endswith("party left out as you chose"):
+            return why.split(" to ")[0] + ": party left out as you chose"
+        return why
+
+    def _load_log(self):
+        hist = self.view.get() == "History"
+        (self.log.pack_forget if hist else self.hist.pack_forget)()
+        (self.hist if hist else self.log).pack(fill="both", expand=True)
+        if hist:
+            return
+        if self.view.get() == "Every row":
+            rows = [{"reason": why, "rows": None, "where": f"    row {r}",
+                     "_tag": "bad" if why.startswith("CHECK") else "warn"} for r, why in self.skipped]
+        else:
+            groups = {}
+            for r, why in self.skipped:
+                groups.setdefault(self._reason_group(why), []).append(r)
+            rows = []
+            for why, rs in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+                where = "    " + ", ".join(str(x) for x in rs[:4]) + (f"  … +{len(rs) - 4:,} more" if len(rs) > 4 else "")
+                rows.append({"reason": why, "rows": len(rs), "where": where,
+                             "_tag": "bad" if why.startswith("CHECK") else None})
+        self.log.load(rows)
+        n = len(self.skipped)
+        self.skip_card.set_badge(f"{n:,} skipped" if n else "", T.WARN)
+
+    def _export_log(self):
+        if not self.skipped:
+            return toast(self.app, "Nothing to export: no rows were skipped.", "warn")
+        df = pd.DataFrame([{"Excel row": r, "Reason": why} for r, why in self.skipped])
+        stem = os.path.splitext(self.skipped_file)[0]
+        _export(self.app, f"Not_imported_{stem}.xlsx", {"Not imported": df}, f"Rows not imported from {self.skipped_file}")
+
     def _show(self, path, res, what):
-        self.log.load([{"file": os.path.basename(path), "row": str(r), "reason": why, "_tag": "warn"}
-                       for r, why in res.skipped])
+        self.skipped, self.skipped_file = list(res.skipped), os.path.basename(path)
+        self._load_log()
         toast(self.app, res.summary(what), "warn" if res.skipped else "good")
         self.refresh()
 

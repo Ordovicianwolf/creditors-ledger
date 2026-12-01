@@ -7,13 +7,23 @@ import customtkinter as ctk
 from . import theme as T
 
 
+def ui_scale(widget) -> float:
+    """CustomTkinter scales its own widgets for high-DPI screens (Surface = 200%); plain ttk
+    widgets such as the Treeview don't, so pixel sizes for those go through this factor."""
+    try:
+        return ctk.ScalingTracker.get_widget_scaling(widget)
+    except Exception:
+        return 1.0
+
+
 def style_treeview(root):
+    k = ui_scale(root)
     s = ttk.Style(root)
     s.theme_use("clam")
     s.configure("Navy.Treeview", background=T.NAVY_CARD, fieldbackground=T.NAVY_CARD,
-                foreground=T.TEXT, rowheight=28, borderwidth=0, font=(T.FONT, 10))
+                foreground=T.TEXT, rowheight=int(32 * k), borderwidth=0, font=(T.FONT, 10))
     s.configure("Navy.Treeview.Heading", background=T.NAVY_SIDE, foreground=T.MUTED,
-                relief="flat", font=(T.FONT, 10, "bold"), padding=(8, 6))
+                relief="flat", font=(T.FONT, 10, "bold"), padding=(int(10 * k), int(8 * k)))
     s.map("Navy.Treeview.Heading", background=[("active", T.NAVY_CARD_2)])
     s.map("Navy.Treeview", background=[("selected", T.ACCENT)], foreground=[("selected", "#ffffff")])
     s.layout("Navy.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
@@ -23,14 +33,16 @@ class DataTable(ctk.CTkFrame):
     """Treeview with columns spec [(key, heading, width, 'w'|'e')]. Numbers right-aligned.
     Click a heading to sort. rows: list of dicts; each row may carry '_tag' (good/warn/bad/muted/bold)."""
 
-    def __init__(self, master, columns, height=12, on_select=None, selectmode="browse", **kw):
+    def __init__(self, master, columns, height=12, on_select=None, selectmode="browse",
+                 empty="Nothing here yet.", **kw):
         super().__init__(master, fg_color=T.NAVY_CARD, corner_radius=12, **kw)
         self.columns = columns
+        k = ui_scale(self)
         self.tree = ttk.Treeview(self, columns=[c[0] for c in columns], show="headings",
                                  style="Navy.Treeview", height=height, selectmode=selectmode)
         for key, head, width, anchor in columns:
             self.tree.heading(key, text=head, anchor=anchor, command=lambda k=key: self._sort(k))
-            self.tree.column(key, width=width, minwidth=width, anchor=anchor, stretch=anchor == "w")
+            self.tree.column(key, width=int(width * k), minwidth=int(width * k), anchor=anchor, stretch=anchor == "w")
         sb = ctk.CTkScrollbar(self, orientation="vertical", command=self.tree.yview,
                               button_color=T.EDGE, button_hover_color=T.ACCENT)
         xb = ctk.CTkScrollbar(self, orientation="horizontal", command=self.tree.xview,
@@ -45,6 +57,7 @@ class DataTable(ctk.CTkFrame):
         self.tree.tag_configure("bold", font=(T.FONT, 10, "bold"))
         self.tree.tag_configure("alt", background="#17305b")
         self._rows, self._sort_desc = [], {}
+        self.empty = ctk.CTkLabel(self, text=empty, text_color=T.MUTED, font=T.font(12), fg_color=T.NAVY_CARD)
         if on_select:
             self.tree.bind("<<TreeviewSelect>>", lambda e: on_select(self.selected()))
 
@@ -55,6 +68,10 @@ class DataTable(ctk.CTkFrame):
             vals = [self._fmt(r.get(c[0]), c[3]) for c in self.columns]
             tags = [t for t in (r.get("_tag"),) if t] + (["alt"] if i % 2 else [])
             self.tree.insert("", "end", iid=str(i), values=vals, tags=tags)
+        if rows:
+            self.empty.place_forget()
+        else:
+            self.empty.place(relx=0.5, rely=0.55, anchor="center")
 
     @staticmethod
     def _fmt(v, anchor):
@@ -72,6 +89,31 @@ class DataTable(ctk.CTkFrame):
         self._sort_desc[key] = desc
         keyed = sorted(self._rows, key=lambda r: (r.get(key) is None, r.get(key) if not isinstance(r.get(key), str) else r.get(key).lower()), reverse=desc)
         self.load(keyed)
+
+
+class Card(ctk.CTkFrame):
+    """Rounded panel with a title row (title, optional count badge, optional buttons on the right).
+    Put content in card.body."""
+
+    def __init__(self, master, title, subtitle="", **kw):
+        super().__init__(master, fg_color=T.NAVY_CARD, corner_radius=14, border_width=1, border_color=T.EDGE, **kw)
+        head = ctk.CTkFrame(self, fg_color="transparent"); head.pack(fill="x", padx=16, pady=(12, 6))
+        left = ctk.CTkFrame(head, fg_color="transparent"); left.pack(side="left")
+        row = ctk.CTkFrame(left, fg_color="transparent"); row.pack(anchor="w")
+        ctk.CTkLabel(row, text=title, font=T.font(14, "bold"), text_color=T.TEXT).pack(side="left")
+        self.badge = ctk.CTkLabel(row, text="", font=T.font(11, "bold"), text_color=T.NAVY_BG,
+                                  fg_color=T.WARN, corner_radius=9, height=20)
+        if subtitle:
+            ctk.CTkLabel(left, text=subtitle, font=T.font(11), text_color=T.MUTED).pack(anchor="w")
+        self.actions = ctk.CTkFrame(head, fg_color="transparent"); self.actions.pack(side="right")
+        self.body = ctk.CTkFrame(self, fg_color="transparent"); self.body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+    def set_badge(self, text, colour=None):
+        if text:
+            self.badge.configure(text=f"  {text}  ", fg_color=colour or T.WARN)
+            self.badge.pack(side="left", padx=10)
+        else:
+            self.badge.pack_forget()
 
 
 class Kpi(ctk.CTkFrame):
