@@ -1,5 +1,5 @@
 {
-  "_help": "Header names the importer accepts for each field. Matching ignores case, spaces and punctuation. Add your own export's header text to the list; title rows above the header are skipped automatically. Order matters: the first alias found wins. voucher_rules: journal_skip_words = parties left out of journals by default (you can change it on import); cash_ledger_words = names that count as cash/bank for the CHECK flag.",
+  "_help": "Header names the importer accepts for each field. Matching ignores case, spaces and punctuation. Add your own export's header text to the list; title rows above the header are skipped automatically. Order matters: the first alias found wins. voucher_rules: journal_skip_words = parties left out of journals by default (you can change it on import); cash_ledger_words = names that count as cash/bank for the CHECK flag. Headers the app doesn't know: it asks you to match them on import and adds your answer here.",
   "invoices": {
     "creditor": {
       "aliases": [
@@ -9,7 +9,11 @@
         "Creditor",
         "Supplier",
         "Vendor",
-        "Particulars"
+        "Particulars",
+        "Vendor Name",
+        "Supplier Name",
+        "Contact",
+        "Name"
       ]
     },
     "invoice_no": {
@@ -24,14 +28,25 @@
         "Invoice Number",
         "Bill Ref",
         "Vch No.",
-        "Voucher No"
+        "Voucher No",
+        "Reference",
+        "Invoice #",
+        "Bill #",
+        "Bill Number",
+        "Num",
+        "Document No",
+        "Doc No"
       ]
     },
     "date": {
       "aliases": [
         "Date",
         "Bill Date",
-        "Invoice Date"
+        "Invoice Date",
+        "Issue Date",
+        "Txn Date",
+        "Transaction Date",
+        "Document Date"
       ]
     },
     "amount": {
@@ -44,7 +59,11 @@
         "Balance",
         "Gross Total",
         "Debit Amount",
-        "Debit"
+        "Debit",
+        "Balance Due",
+        "Amount Due",
+        "Open Balance",
+        "Amount Outstanding"
       ]
     },
     "credit": {
@@ -71,14 +90,22 @@
         "Ledger Name",
         "Creditor",
         "Supplier",
-        "Payee"
+        "Payee",
+        "Vendor",
+        "Vendor Name",
+        "Supplier Name",
+        "Contact",
+        "Name"
       ]
     },
     "date": {
       "aliases": [
         "Date",
         "Payment Date",
-        "Voucher Date"
+        "Voucher Date",
+        "Txn Date",
+        "Transaction Date",
+        "Paid Date"
       ]
     },
     "amount": {
@@ -86,7 +113,9 @@
         "Debit Amount",
         "Debit",
         "Amount",
-        "Paid Amount"
+        "Paid Amount",
+        "Payment Amount",
+        "Amount Paid"
       ]
     },
     "reference": {
@@ -96,7 +125,11 @@
         "Reference",
         "Ref",
         "Cheque No",
-        "Instrument No"
+        "Instrument No",
+        "Num",
+        "Payment No",
+        "Cheque Number",
+        "Transaction No"
       ],
       "required": false
     }
@@ -126,7 +159,11 @@
         "Party Name",
         "Creditor",
         "Supplier",
-        "Name"
+        "Name",
+        "Vendor",
+        "Vendor Name",
+        "Supplier Name",
+        "Contact"
       ]
     },
     "amount": {
@@ -136,7 +173,10 @@
         "Opening",
         "Closing Balance",
         "Balance",
-        "Amount"
+        "Amount",
+        "Balance Due",
+        "Open Balance",
+        "Amount Due"
       ]
     }
   }

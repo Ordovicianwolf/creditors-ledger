@@ -33,11 +33,25 @@ Bill number = *Supplier Invoice No.* if exported, otherwise *Vch No.* Educationa
 
 Re-importing the same file is safe: existing invoices/payments are skipped.
 
+## Not on Tally? (Manager.io, QuickBooks, Oracle, Sage, own Excel)
+
+Two ways in, both from the Import page:
+
+1. **Templates** button saves three blank Excel files (bills, opening balances, payments).
+   Paste your data into the first sheet ("Fill this") and import with the matching button.
+   Each file also has an *Example* sheet and a *How to fill* sheet; those are never imported.
+2. **Your system's own export.** If the app doesn't recognise the headers, a *Match the columns*
+   pop-up asks which column is the supplier, invoice number, date and amount, showing the first
+   value under each. The answer is added to `config/column_map.json`, so the next file laid out
+   the same way imports straight in. Common Manager.io / QuickBooks headers (Reference, Issue date,
+   Balance due, Open balance, Num, Vendor) are already known.
+
 ## Different Excel layout?
 
 Edit `config/column_map.json` (button *Edit column names* on the Import page). Each field lists the
 header texts it accepts; matching ignores case, spaces and punctuation, and title rows above the
-header are skipped automatically. Amounts like `12,500.00 Cr` and dates like `1-Apr-25` are understood.
+header are skipped automatically. Order matters: the first name found wins. Amounts like
+`12,500.00 Cr` and dates like `1-Apr-25` are understood.
 
 ## Run / build (Windows)
 

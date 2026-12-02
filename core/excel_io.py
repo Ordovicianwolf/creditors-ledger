@@ -65,6 +65,55 @@ def read_mapped(path, fields: dict, scan_rows: int = 30) -> pd.DataFrame:
                        f"Add your column names to config/column_map.json.")
 
 
+def guess_header(path, fields: dict, scan_rows: int = 30):
+    """For the 'match columns' step when read_mapped fails: the likeliest header row (the one with
+    the most text cells, ties to the one matching most aliases), its headers, what already
+    matches, and a sample value under each header.
+    Returns (headers, {field: header or None}, {header: sample})."""
+    raw = read_raw(path)
+    wanted = {f: [_norm(a) for a in spec["aliases"]] for f, spec in fields.items()}
+    best, best_score = 0, (-1, -1)
+    for r in range(min(scan_rows, len(raw))):
+        vals = raw.iloc[r].tolist()
+        texts = [v for v in vals if isinstance(v, str) and v.strip() and not parse_amount(v)]
+        hits = sum(any(_norm(v) in names for v in texts) for names in wanted.values())
+        score = (hits, len(texts))
+        if score > best_score:
+            best, best_score = r, score
+    row = raw.iloc[best].tolist()
+    headers, sample = [], {}
+    for i, v in enumerate(row):
+        h = " ".join(str(v).split()) if v is not None and not (isinstance(v, float) and pd.isna(v)) else ""
+        if not h or h in headers:
+            continue
+        headers.append(h)
+        below = raw.iloc[best + 1: best + 12, i].dropna().tolist()
+        sample[h] = next((x for x in below if str(x).strip()), "")
+    auto = {}
+    for f, names in wanted.items():
+        auto[f] = next((h for a in names for h in headers if _norm(h) == a and h not in auto.values()), None)
+    return headers, auto, sample
+
+
+def remember_headers(map_path, kind: str, chosen: dict, auto: dict = None, save_to=None) -> dict:
+    """Add the user's header names to the column map so the next file like this imports straight
+    away. A header picked over one the app would have found goes first (alias order = priority).
+    Returns the updated map."""
+    m = load_map(map_path)
+    for f, h in chosen.items():
+        if not h or (auto or {}).get(f) == h:
+            continue   # nothing picked, or the app found it already: leave the order alone
+        al = m[kind][f]["aliases"]
+        if any(_norm(a) == _norm(h) for a in al):
+            al[:] = [h] + [a for a in al if _norm(a) != _norm(h)]
+        else:
+            al.append(h)
+    out = Path(save_to or map_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(m, indent=2, ensure_ascii=False), encoding="utf-8")
+    return m
+
+
 def parse_amount(v):
     """'12,500.00 Cr' / '(1,000)' / 1500 -> float. Returns None for blanks/text."""
     if v is None or (isinstance(v, float) and pd.isna(v)):

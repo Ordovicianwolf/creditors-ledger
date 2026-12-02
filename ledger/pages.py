@@ -9,8 +9,8 @@ import customtkinter as ctk
 import pandas as pd
 
 from core import theme as T
-from core.excel_io import MappingError, export, parse_date
-from core.paths import config_file
+from core.excel_io import MappingError, export, guess_header, load_map, parse_date, remember_headers
+from core.paths import app_dir, config_file
 from core.widgets import Card, DataTable, Kpi, button, page_header, toast
 
 from .store import AGE_BUCKETS, Ledger, c2m, m2c
@@ -151,6 +151,9 @@ class ImportPage(ctk.CTkFrame):
                tip="Payments after the cut-off; they wait in Unallocated.\nTally: Payment Register exported to Excel.").pack(side="left", padx=12)
         button(r2, "Edit column names", lambda: _open_file(config_file("column_map.json")),
                primary=False, width=160).pack(side="right")
+        button(r2, "Templates", self._templates, primary=False, width=120,
+               tip="Excel templates for bills, opening balances and payments.\n"
+                   "For Manager.io, QuickBooks, Oracle or any system: paste your data in and import.").pack(side="right", padx=8)
 
         self.skip_card = Card(self, "Rows not imported", "Last import  ·  grouped by reason, every row, or all past imports")
         self.skip_card.pack(fill="both", expand=True, pady=(14, 0))
@@ -188,6 +191,29 @@ class ImportPage(ctk.CTkFrame):
                 r["_tag"] = "muted"
             r["added"] = f"{r['added'] or 0:,}"; r["skipped"] = f"{r['skipped'] or 0:,}"
         self.hist.load(rows)
+
+    def _match(self, kind, path):
+        """Headers not recognised: ask which column is which, remember it, and say if the import can go on."""
+        d = MatchColumnsDialog(self.app, kind, self.app.ledger.map[kind], path)
+        self.app.wait_window(d)
+        if not d.ok:
+            return False
+        self.app.ledger.map = remember_headers(config_file("column_map.json"), kind, d.chosen, d.auto,
+                                               save_to=app_dir() / "config" / "column_map.json")
+        return True
+
+    def _templates(self):
+        folder = filedialog.askdirectory(parent=self.app, title="Save the templates in which folder?",
+                                         initialdir=self.app.ledger.get("last_import_dir") or None)
+        if not folder:
+            return
+        from .templates import write_templates
+        try:
+            files = write_templates(folder)
+        except PermissionError:
+            return toast(self.app, "Could not save: a template is open in Excel. Close it and try again.", "bad", 6000)
+        toast(self.app, f"{len(files)} templates saved in {folder}", "good")
+        _open_file(folder)
 
     def _pick(self):
         # Start where the last file came from; Tally exports often sit in its own install folder.
@@ -283,8 +309,9 @@ class ImportPage(ctk.CTkFrame):
                 if not d.ok:
                     return
             self._show(path, self.app.ledger.import_invoices(path, cut, scan=scan), "invoices")
-        except MappingError as e:
-            toast(self.app, str(e), "bad", 9000)
+        except MappingError:
+            if self._match("invoices", path):
+                self.do_invoices(path)
 
     def do_balances(self, path=None):
         """For a Tally company split by year that only carried lump balances: Group Summary of
@@ -303,8 +330,9 @@ class ImportPage(ctk.CTkFrame):
                 if not d.ok:
                     return
             self._show(path, self.app.ledger.import_opening_balances(path, cut, scan=scan), "opening balances")
-        except MappingError as e:
-            toast(self.app, str(e), "bad", 9000)
+        except MappingError:
+            if self._match("balances", path):
+                self.do_balances(path)
 
     def do_payments(self, path=None):
         if not self.app.ledger.cutoff:
@@ -314,8 +342,9 @@ class ImportPage(ctk.CTkFrame):
             return
         try:
             self._show(path, self.app.ledger.import_payments(path), "payments")
-        except MappingError as e:
-            toast(self.app, str(e), "bad", 9000)
+        except MappingError:
+            if self._match("payments", path):
+                self.do_payments(path)
 
     def reset(self):
         d = ctk.CTkInputDialog(text="Type DELETE to remove all creditors, invoices, payments and allocations.",
@@ -472,6 +501,71 @@ class VoucherTypesDialog(_Modal):
         self._label(e)
 
     def _go(self):
+        self.ok = True
+        self.destroy()
+
+
+class MatchColumnsDialog(_Modal):
+    """A file from another system whose headers the app doesn't know: say which column is which.
+    The answer is added to the column map, so the next file laid out the same way goes straight in."""
+    LABELS = {
+        "invoices": [("creditor", "Supplier / creditor name"), ("invoice_no", "Invoice number"),
+                     ("date", "Invoice date"), ("amount", "Amount still unpaid")],
+        "balances": [("creditor", "Supplier / creditor name"), ("amount", "Opening balance")],
+        "payments": [("creditor", "Supplier / creditor name"), ("date", "Payment date"),
+                     ("amount", "Amount paid"), ("reference", "Reference (optional)")],
+    }
+    NONE = "(not in this file)"
+
+    def __init__(self, master, kind, fields, path):
+        super().__init__(master, "Match the columns", "760x440")
+        self.kind, self.fields, self.ok = kind, fields, False
+        self.headers, self.auto, self.sample = guess_header(path, fields)
+        ctk.CTkLabel(self, text="Which column is which?", font=T.font(16, "bold"),
+                     text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 0))
+        ctk.CTkLabel(self, text=f"{os.path.basename(path)}  \u00b7  the app didn't recognise these headers. "
+                     "Pick them once; files laid out the same way import straight in next time.",
+                     font=T.font(12), text_color=T.MUTED, wraplength=720, justify="left").pack(anchor="w", padx=18, pady=(2, 12))
+        grid = ctk.CTkFrame(self, fg_color=T.NAVY_CARD, corner_radius=12); grid.pack(fill="x", padx=18)
+        for c, h in enumerate(("In the app", "Column in your file", "First value")):
+            ctk.CTkLabel(grid, text=h, font=T.font(11, "bold"), text_color=T.MUTED).grid(
+                row=0, column=c, padx=12, pady=(10, 4), sticky="w")
+        self.vars = {}
+        for i, (f, label) in enumerate(self.LABELS[kind], start=1):
+            req = fields[f].get("required", True)
+            var = ctk.StringVar(value=self.auto.get(f) or self.NONE)
+            ex = ctk.CTkLabel(grid, text="", font=T.font(12), text_color=T.MUTED, width=200, anchor="w")
+            ctk.CTkLabel(grid, text=label + ("" if req else ""), font=T.font(13), text_color=T.TEXT,
+                         anchor="w", width=220).grid(row=i, column=0, padx=12, pady=6, sticky="w")
+            ctk.CTkOptionMenu(grid, variable=var, values=[self.NONE] + self.headers, width=240,
+                              font=T.font(12), fg_color=T.NAVY_SIDE, button_color=T.EDGE).grid(row=i, column=1, padx=12, pady=6, sticky="w")
+            ex.grid(row=i, column=2, padx=12, pady=6, sticky="w")
+            var.trace_add("write", lambda *_, ex=ex, var=var: self._ex(ex, var.get()))
+            self._ex(ex, var.get())
+            self.vars[f] = var
+        self.err = ctk.CTkLabel(self, text="", font=T.font(12), text_color=T.BAD)
+        self.err.pack(anchor="w", padx=18, pady=(10, 0))
+        foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", side="bottom", padx=18, pady=14)
+        ctk.CTkLabel(foot, text="Remembered in Edit column names.", font=T.font(11),
+                     text_color=T.MUTED).pack(side="left")
+        button(foot, "Import", self._go, width=120).pack(side="right")
+        button(foot, "Cancel", self.destroy, primary=False, width=100).pack(side="right", padx=8)
+
+    def _ex(self, label, header):
+        v = self.sample.get(header, "")
+        if hasattr(v, "strftime"):
+            v = v.strftime("%d-%b-%Y")
+        label.configure(text=str(v)[:28])
+
+    def _go(self):
+        chosen = {f: (v.get() if v.get() != self.NONE else None) for f, v in self.vars.items()}
+        missing = [lab for f, lab in self.LABELS[self.kind] if self.fields[f].get("required", True) and not chosen[f]]
+        picked = [h for h in chosen.values() if h]
+        if missing:
+            self.err.configure(text="Still needed: " + ", ".join(missing)); return
+        if len(picked) != len(set(picked)):
+            self.err.configure(text="Each column can only be used once."); return
+        self.chosen = chosen
         self.ok = True
         self.destroy()
 
