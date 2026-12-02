@@ -266,24 +266,48 @@ class Ledger:
     GROUP_SKIP_WORDS = ("patient", "salary", "salaries", "wage", "staff", "deposit")
 
     def scan_balances(self, path):
-        """Tally Group Summary (Detailed): the sub-groups with their parties, pre-ticked from last
-        time (or on, unless the name looks like patients/salaries/deposits). None for a plain
-        two-column list, which imports as-is."""
+        """Tally Group Summary (Detailed): the group tree, flattened in display order. Each entry
+        knows its parent; ledgers are ticked from last time (or on, unless the group name looks
+        like patients/salaries/deposits). None for a plain two-column list, which imports as-is."""
         from .tally_groups import read_group_summary
         gs = read_group_summary(path)
         if gs is None:
             return None
         saved = json.loads(self.get("group_choices", "{}"))
         entries = []
-        for g in gs.groups:
-            prev = saved.get(_key(g.name))
+
+        def walk(g, parent, path_):
+            key = _key(path_)
+            prev = saved.get(key)
+            up = entries[parent]["on"] if parent is not None else True
+            if prev is not None:
+                on = prev["on"]
+            else:
+                on = up and not any(w in g.name.lower() for w in self.GROUP_SKIP_WORDS)
+            me = len(entries)
             entries.append({
-                "type": g.name, "count": len(g.parties), "amount": g.total,
+                "key": key, "type": g.name, "path": path_, "parent": parent,
+                "depth": 0 if parent is None else entries[parent]["depth"] + 1,
+                "count": len(g.parties), "amount": g.total, "bare": g.bare,
                 "parties": {n: (1, a) for n, a in g.parties.items()},
-                "unexpanded": g.unexpanded,
-                "on": prev["on"] if prev else not any(w in g.name.lower() for w in self.GROUP_SKIP_WORDS),
+                "on": on,
                 "excluded": sorted(n for n in g.parties if prev and _key(n) in set(prev.get("excluded", [])))})
+            for c in g.children:
+                walk(c, me, f"{path_} > {c.name}")
+
+        for g in gs.groups:
+            walk(g, None, g.name)
         return {"label": gs.label, "as_at": gs.as_at, "root": gs.root, "groups": entries}
+
+    @staticmethod
+    def _under(groups, j, i):
+        """True when group j sits somewhere below group i."""
+        p = groups[j].get("parent")
+        while p is not None:
+            if p == i:
+                return True
+            p = groups[p].get("parent")
+        return False
 
     def import_opening_balances(self, path, cutoff: date, scan=None) -> ImportResult:
         """Fallback when bill-wise detail isn't available (e.g. a Tally company split by year that
@@ -298,14 +322,23 @@ class Ledger:
         lines = []  # (excel_row, name, signed amount, + = Cr)
         if scan is not None:
             saved = json.loads(self.get("group_choices", "{}"))
-            for g in scan["groups"]:
-                saved[_key(g["type"])] = {"on": g["on"], "excluded": sorted(_key(p) for p in g["excluded"])}
-                if not g["on"]:
-                    res.skipped.append(("-", f"{g['type']}: sub-group left out as you chose ({g['count']} parties)"))
+            groups = scan["groups"]
+            live = []   # a group counts only if it and every group above it are ticked
+            for g in groups:
+                live.append(g["on"] and (g.get("parent") is None or live[g["parent"]]))
+            for i, g in enumerate(groups):
+                saved[g.get("key") or _key(g["type"])] = {"on": g["on"],
+                                                         "excluded": sorted(_key(p) for p in g["excluded"])}
+                name = g.get("path", g["type"])
+                if not live[i]:
+                    if g.get("parent") is None or live[g["parent"]]:   # say it once, at the top of the branch
+                        n = sum(x["count"] for j, x in enumerate(groups) if j == i or self._under(groups, j, i))
+                        res.skipped.append(("-", f"{name}: group left out as you chose"
+                                                 + (f" ({n} parties)" if n else "")))
                     continue
-                for sub, amt in g["unexpanded"]:
-                    res.skipped.append(("-", f"{g['type']} > {sub}: not itemised in this file ({amt:,.2f}). "
-                                             "Set Tally to expand all levels and export again"))
+                if g.get("bare"):
+                    res.skipped.append(("-", f"{name}: not itemised in this file ({g['amount']:,.2f}). "
+                                             "Its ledgers are needed: export ledger-wise or expand all levels"))
                 for n, (_, amt) in g["parties"].items():
                     if n in g["excluded"]:
                         res.skipped.append(("-", f"{g['type']} to {n}: party left out as you chose"))

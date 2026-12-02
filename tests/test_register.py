@@ -151,7 +151,7 @@ def test_group_summary_subgroups_and_parties(tmp_path):
     g = {e["type"]: e for e in scan["groups"]}
     assert scan["as_at"] == date(2025, 12, 31) and scan["label"] == "Closing Balance"
     assert not g["IP PATIENTS"]["on"] and g["Trade Creditors"]["on"]           # patients off by default
-    assert g["Trade Creditors"]["unexpanded"] == [("Credit Limit 90 Days", 700)]
+    assert g["Credit Limit 90 Days"]["bare"] and g["Credit Limit 90 Days"]["parent"] == 0     # nested under Trade
     g["Trade Creditors"]["excluded"] = ["Beta Labs"]
     res = lg.import_opening_balances(f, date(2025, 12, 31), scan=scan)
     bal = {c["name"]: c2m(c["balance"]) for c in lg.summary()}
@@ -179,3 +179,34 @@ def test_undo_whole_import(tmp_path):
         lg.undo_import(imp)
     lg.import_invoices(f, date(2024, 12, 31))          # the right file can go back in afterwards
     assert len(lg.invoices()) == 3
+
+
+def test_group_tree_nested_groups(tmp_path):
+    """Expanded export: a group inside a group, with its own ledgers. Unticking the inner group
+    leaves the outer group's own ledgers in; unticking the outer group takes the whole branch out."""
+    from openpyxl import Workbook as WB
+    from openpyxl.styles import Alignment, Font
+    wb = WB(); ws = wb.active
+    ws.append(["", "SUNDRY CREDITORS"]); ws.append(["Particulars", "1-Jan-2025 to 31-Dec-2025"])
+    ws.append(["", "Closing Balance"]); ws.append(["", "Debit", "Credit"])
+    rows = [("Other Payables", None, 900, "b", 0), ("Payable Salary", None, 500, "b", 2),
+            ("Staff A", None, 300, "i", 4), ("Staff B", None, 200, "i", 4),
+            ("Locus Attorneys", None, 400, "i", 2), ("Trade", None, 100, "b", 0), ("Gamma Ltd", None, 100, "i", 2)]
+    for name, dr, cr, style, ind in rows:
+        ws.append([name, dr, cr])
+        c = ws.cell(row=ws.max_row, column=1)
+        c.font = Font(bold=style == "b", italic=style == "i"); c.alignment = Alignment(indent=ind)
+    f = tmp_path / "gs.xlsx"; wb.save(f)
+    lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
+    scan = lg.scan_balances(f)
+    names = [(g["type"], g["parent"], g["count"]) for g in scan["groups"]]
+    assert names == [("Other Payables", None, 1), ("Payable Salary", 0, 2), ("Trade", None, 1)]
+    assert scan["groups"][0]["amount"] == 900 and scan["groups"][1]["path"] == "Other Payables > Payable Salary"
+    assert not scan["groups"][1]["on"]                       # 'salary' is off by default
+    lg.import_opening_balances(f, date(2025, 12, 31), scan=scan)
+    assert {c["name"] for c in lg.summary()} == {"Locus Attorneys", "Gamma Ltd"}
+    again = lg.scan_balances(f)                              # remembered by full path
+    assert not again["groups"][1]["on"] and again["groups"][0]["on"]
+    again["groups"][0]["on"] = False                         # whole branch out
+    res = lg.import_opening_balances(f, date(2025, 12, 31), scan=again)
+    assert any("Other Payables: group left out" in w and "3 parties" in w for _, w in res.skipped)

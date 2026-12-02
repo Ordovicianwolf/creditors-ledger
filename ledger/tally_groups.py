@@ -16,12 +16,21 @@ from core.excel_io import parse_amount, parse_date, parse_side
 @dataclass
 class Group:
     name: str
-    parties: dict = field(default_factory=dict)      # name -> signed amount (+ = Cr, we owe)
-    unexpanded: list = field(default_factory=list)   # [(sub-group name, signed amount)] with no parties listed
+    indent: int = 0
+    own: float = 0.0                                  # the amount on the group's own row
+    parties: dict = field(default_factory=dict)       # name -> signed amount (+ = Cr, we owe)
+    children: list = field(default_factory=list)      # nested sub-groups (Group)
+
+    @property
+    def bare(self):
+        """A sub-group Tally exported as one total, without its ledgers."""
+        return not self.parties and not self.children
 
     @property
     def total(self):
-        return sum(self.parties.values()) + sum(a for _, a in self.unexpanded)
+        if self.bare:
+            return self.own
+        return sum(self.parties.values()) + sum(c.total for c in self.children)
 
 
 @dataclass
@@ -29,7 +38,7 @@ class GroupSummary:
     root: str = ""
     label: str = ""          # 'Opening Balance' / 'Closing Balance'
     as_at: object = None     # date the balances are at (period start for opening, end for closing)
-    groups: list = field(default_factory=list)
+    groups: list = field(default_factory=list)   # top-level sub-groups; each may hold nested ones
 
 
 def _norm(s):
@@ -79,8 +88,10 @@ def read_group_summary(path):
         amt = parse_amount(v) or 0
         return -amt if side in ("dr", "-") else amt
 
+    # Tree by indent: a bold row (or a plain indented row) is a group; italic rows are ledgers.
+    # Each row belongs to the nearest open group with a smaller indent.
     direct = Group(f"Directly under {gs.root or 'the group'}")
-    cur = None
+    stack = []   # open groups, outermost first
     for r in ws.iter_rows(min_row=start + 1):
         a = r[0]
         name = " ".join(str(a.value or "").split())
@@ -89,16 +100,19 @@ def read_group_summary(path):
         if name.lower() == "grand total":
             break
         bold, ital = bool(a.font and a.font.b), bool(a.font and a.font.i)
-        indent = (a.alignment.indent or 0) if a.alignment else 0
-        if bold:
-            cur = Group(name); gs.groups.append(cur)
-        elif ital:
-            (cur or direct).parties[name] = signed(r)
-        elif indent == 0 or cur is None:
-            direct.parties[name] = signed(r)   # a ledger sitting straight under the main group
-            cur = None
+        indent = int((a.alignment.indent or 0) if a.alignment else 0)
+        indent += (len(str(a.value)) - len(str(a.value).lstrip(" "))) // 2   # some exports indent with spaces
+        while stack and stack[-1].indent >= indent:
+            stack.pop()
+        if ital:
+            (stack[-1] if stack else direct).parties[name] = signed(r)
+        elif bold or (indent > 0 and stack):
+            g = Group(name, indent, signed(r))
+            (stack[-1].children if stack else gs.groups).append(g)
+            stack.append(g)
         else:
-            cur.unexpanded.append((name, signed(r)))
+            stack.clear()
+            direct.parties[name] = signed(r)   # a ledger sitting straight under the main group
     if not gs.groups and (debit_col is None or not direct.parties):
         return None  # plain list with one amount column: read it by column names instead
     # Ledger-wise export (Alt+F5, no sub-group rows): every party lands in the one 'direct' group.

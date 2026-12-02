@@ -477,73 +477,154 @@ class VoucherTypesDialog(_Modal):
 
 
 class GroupsDialog(_Modal):
-    """Group Summary import: tick the sub-groups that are real creditors (IP patients' deposits,
-    salaries payable etc. are not), untick single parties, see what the file doesn't itemise."""
+    """Group Summary import as a tick tree: a big tick per group (nested groups too), small ticks per
+    ledger. Unticking a group unticks everything under it; a partly ticked group shows a half tick.
+    Choices are written back into scan (on / excluded) and remembered by the store."""
+    ON, OFF, HALF = "\u2611", "\u2610", "\u25a3"
 
     def __init__(self, master, scan, filename, cutoff):
-        super().__init__(master, "Sub-groups in this file", "900x560")
+        super().__init__(master, "Groups in this file", "920x640")
         self.scan, self.ok = scan, False
+        self.groups = scan["groups"]
         ctk.CTkLabel(self, text=f"Which parts of {scan['root'].title() or 'the group'} are creditors?",
                      font=T.font(16, "bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 0))
         asat = scan["as_at"]
         same = asat == cutoff
-        note = (f"{filename}  ·  {scan['label']} as at {asat:%d-%b-%Y}" if asat else f"{filename}  ·  {scan['label']}")
+        note = (f"{filename}  \u00b7  {scan['label']} as at {asat:%d-%b-%Y}" if asat else f"{filename}  \u00b7  {scan['label']}")
         if asat and not same:
-            note += f"  ·  your cut-off is {cutoff:%d-%b-%Y}: change one so they match"
+            note += f"  \u00b7  your cut-off is {cutoff:%d-%b-%Y}: change one so they match"
         ctk.CTkLabel(self, text=note, font=T.font(12), text_color=T.MUTED if same or not asat else T.WARN,
-                     wraplength=860, justify="left").pack(anchor="w", padx=18, pady=(2, 10))
-        grid = ctk.CTkScrollableFrame(self, fg_color=T.NAVY_CARD, corner_radius=12)
-        grid.pack(fill="both", expand=True, padx=18)
-        for c, (h, w) in enumerate((("Sub-group", 300), ("Parties", 70), ("Net balance", 170), ("", 170))):
-            ctk.CTkLabel(grid, text=h, font=T.font(11, "bold"), text_color=T.MUTED, width=w,
-                         anchor="e" if c in (1, 2) else "w").grid(row=0, column=c, padx=6, pady=(6, 4), sticky="w")
-        self.pbtn, i = {}, 1
-        for e in scan["groups"]:
-            var = ctk.BooleanVar(value=e["on"])
-            ctk.CTkCheckBox(grid, text=e["type"], variable=var, font=T.font(12, "bold"), width=300,
-                            border_color=T.EDGE, fg_color=T.ACCENT,
-                            command=lambda e=e, v=var: self._toggle(e, v)).grid(row=i, column=0, padx=6, pady=4, sticky="w")
-            ctk.CTkLabel(grid, text=f"{e['count']:,}", font=T.font(12), width=70, anchor="e").grid(row=i, column=1, padx=6)
-            amt = e["amount"]
-            ctk.CTkLabel(grid, text=f"{T.money(abs(amt))} {'Cr' if amt >= 0 else 'Dr'}", font=T.font(12), width=170,
-                         anchor="e").grid(row=i, column=2, padx=6)
-            b = button(grid, "", lambda e=e: self._parties(e), primary=False, width=170)
-            b.grid(row=i, column=3, padx=6, pady=4)
-            self.pbtn[e["type"]] = b
-            self._label(e)
-            i += 1
-            for sub, a in e["unexpanded"]:
-                ctk.CTkLabel(grid, text=f"      ↳ {sub}: {T.money(abs(a))} not itemised in this file",
-                             font=T.font(11), text_color=T.WARN, anchor="w").grid(row=i, column=0, columnspan=4,
-                                                                                  padx=6, sticky="w")
-                i += 1
-        if any(e["unexpanded"] for e in scan["groups"]):
-            ctk.CTkLabel(self, text="Amber lines are sub-groups Tally exported as one total, without their parties. "
-                         "In Tally press F12 (Configure), set \"Expand all levels in Detailed format\" to Yes, and export again.",
-                         font=T.font(11), text_color=T.WARN, wraplength=860, justify="left").pack(anchor="w", padx=18, pady=(8, 0))
+                     wraplength=880, justify="left").pack(anchor="w", padx=18, pady=(2, 8))
+
+        bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", padx=18, pady=(0, 8))
+        self.q = ctk.CTkEntry(bar, width=320, placeholder_text="Find a ledger or group", font=T.font(12))
+        self.q.pack(side="left")   # no textvariable: CTk hides the placeholder when one is set
+        self.q.bind("<KeyRelease>", lambda e: self._find())
+        self.found = ctk.CTkLabel(bar, text="", font=T.font(11), text_color=T.MUTED)
+        self.found.pack(side="left", padx=10)
+        button(bar, "Untick all", lambda: self._set_all(False), primary=False, width=110).pack(side="right")
+        button(bar, "Tick all", lambda: self._set_all(True), primary=False, width=100).pack(side="right", padx=8)
+
+        from tkinter import ttk
+        from core.widgets import ui_scale
+        k = ui_scale(self)
+        box = ctk.CTkFrame(self, fg_color=T.NAVY_CARD, corner_radius=12); box.pack(fill="both", expand=True, padx=18)
+        self.tree = ttk.Treeview(box, columns=("n", "amt"), style="Navy.Treeview", selectmode="browse")
+        self.tree.heading("#0", text="Group / ledger   (click a row to tick or untick)", anchor="w")
+        self.tree.heading("n", text="Ticked", anchor="e"); self.tree.heading("amt", text="Net balance", anchor="e")
+        self.tree.column("#0", width=int(520 * k), stretch=True)
+        self.tree.column("n", width=int(110 * k), anchor="e", stretch=False)
+        self.tree.column("amt", width=int(190 * k), anchor="e", stretch=False)
+        self.tree.tag_configure("grp", font=(T.FONT, 10, "bold"))
+        self.tree.tag_configure("bare", foreground=T.WARN)
+        self.tree.tag_configure("off", foreground=T.MUTED)
+        sb = ctk.CTkScrollbar(box, command=self.tree.yview, button_color=T.EDGE, button_hover_color=T.ACCENT)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y", padx=(0, 4), pady=6)
+        self.tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+
+        # leaves: ledgers and bare groups; each has a tick
+        self.tick, self.leaf_of, self.gid = {}, {}, {}
+        live = []
+        for i, g in enumerate(self.groups):
+            live.append(g["on"] and (g["parent"] is None or live[g["parent"]]))
+            parent = "" if g["parent"] is None else self.gid[g["parent"]]
+            # top level starts closed so the groups show first; nested groups open when ticked
+            iid = self.tree.insert(parent, "end", text="",
+                                   open=live[i] and g["parent"] is not None or len(self.groups) == 1)
+            self.gid[i] = iid
+            if g["bare"]:
+                self.tick[iid] = live[i]
+            for n, (_, amt) in sorted(g["parties"].items(), key=lambda kv: kv[0].lower()):
+                lid = self.tree.insert(iid, "end", text="", values=("", self._amt(amt)))
+                self.tick[lid] = live[i] and n not in g["excluded"]
+                self.leaf_of[lid] = (i, n, amt)
+        self.tree.bind("<ButtonRelease-1>", self._click)
+        self.tree.bind("<space>", lambda e: self._toggle(self.tree.focus()))
+        self._paint()
+
+        if any(g["bare"] for g in self.groups):
+            ctk.CTkLabel(self, text="Amber groups came as one total without their ledgers, so they can't go in as "
+                         "creditors. Export them ledger-wise (Alt+F5) or with all levels expanded to get the names.",
+                         font=T.font(11), text_color=T.WARN, wraplength=880, justify="left").pack(anchor="w", padx=18, pady=(8, 0))
         foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=14)
-        ctk.CTkLabel(foot, text="Your choices are remembered for the next file.", font=T.font(11),
-                     text_color=T.MUTED).pack(side="left")
+        self.total = ctk.CTkLabel(foot, text="", font=T.font(12, "bold"), text_color=T.TEXT)
+        self.total.pack(side="left")
         button(foot, "Import", self._go, width=120).pack(side="right")
         button(foot, "Cancel", self.destroy, primary=False, width=100).pack(side="right", padx=8)
+        self._paint()
 
-    def _toggle(self, e, v):
-        e["on"] = bool(v.get())
-        self._label(e)
+    @staticmethod
+    def _amt(a):
+        return f"{T.money(abs(a))} {'Cr' if a >= 0 else 'Dr'}"
 
-    def _label(self, e):
-        n = e["count"]; keep = n - len(e["excluded"])
-        on = e["on"] and n > 0
-        self.pbtn[e["type"]].configure(text=(f"All {n} parties" if keep == n else f"{keep} of {n} parties") if on else "n/a",
-                                       state="normal" if on else "disabled")
+    def _leaves(self, iid):
+        """Tickable rows at or under iid."""
+        out = [iid] if iid in self.tick else []
+        for c in self.tree.get_children(iid):
+            out += self._leaves(c)
+        return out
 
-    def _parties(self, e):
-        d = PartiesDialog(self, e, question=f"Which parties in {e['type']} are creditors?", counts=False)
-        self.wait_window(d)
-        self.grab_set()
-        self._label(e)
+    def _click(self, e):
+        if self.tree.identify_element(e.x, e.y).endswith("indicator"):
+            return  # the open/close arrow
+        iid = self.tree.identify_row(e.y)
+        if iid:
+            self._toggle(iid)
+
+    def _toggle(self, iid):
+        leaves = self._leaves(iid)
+        if not leaves:
+            return
+        to = not all(self.tick[x] for x in leaves)   # half or off -> on; on -> off
+        for x in leaves:
+            self.tick[x] = to
+        self._paint()
+
+    def _set_all(self, to):
+        for x in self.tick:
+            self.tick[x] = to
+        self._paint()
+
+    def _paint(self):
+        """Redraw ticks, counts and the running total, and write the choices back into scan."""
+        party_ticks = sum(1 for x in self.tick if x in self.leaf_of and self.tick[x])
+        net = sum(self.leaf_of[x][2] for x in self.tick if x in self.leaf_of and self.tick[x])
+        for i, g in enumerate(self.groups):
+            iid = self.gid[i]
+            leaves = self._leaves(iid)
+            on = sum(self.tick[x] for x in leaves)
+            mark = self.ON if leaves and on == len(leaves) else self.OFF if not on else self.HALF
+            ledgers = [x for x in leaves if x in self.leaf_of]
+            n_on = sum(self.tick[x] for x in ledgers)
+            count = ("not itemised" if not ledgers else
+                     f"{n_on} of {len(ledgers)}" if n_on != len(ledgers) else f"all {len(ledgers)}")
+            tags = ("grp",) + (("bare",) if not ledgers else ()) + (("off",) if not on else ())
+            self.tree.item(iid, text=f"  {mark}  {g['type']}", values=(count, self._amt(g["amount"])), tags=tags)
+            g["on"] = bool(on)
+            g["excluded"] = sorted(n for x, (gi, n, _) in self.leaf_of.items() if gi == i and not self.tick[x])
+        for x, (_, n, _) in self.leaf_of.items():
+            self.tree.item(x, text=f"  {self.ON if self.tick[x] else self.OFF}  {n}",
+                           tags=() if self.tick[x] else ("off",))
+        if hasattr(self, "total"):
+            self.total.configure(text=f"Importing {party_ticks:,} creditors  \u00b7  net {self._amt(net)}")
+
+    def _find(self):
+        q = self.q.get().strip().lower()
+        if not q:
+            self.found.configure(text=""); return
+        hits = [x for x, (_, n, _) in self.leaf_of.items() if q in n.lower()]
+        hits += [self.gid[i] for i, g in enumerate(self.groups) if q in g["type"].lower()]
+        for x in hits:
+            p = self.tree.parent(x)
+            while p:
+                self.tree.item(p, open=True); p = self.tree.parent(p)
+        if hits:
+            self.tree.selection_set(hits[0]); self.tree.focus(hits[0]); self.tree.see(hits[0])
+        self.found.configure(text=f"{len(hits)} found" if hits else "no match")
 
     def _go(self):
+        self._paint()
         self.ok = True
         self.destroy()
 
