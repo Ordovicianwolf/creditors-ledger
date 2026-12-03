@@ -77,3 +77,57 @@ def test_table_total_stays_at_the_bottom_when_sorted():
         assert t.selected() == []   # the total row can't be picked as a creditor
     finally:
         root.destroy()
+
+
+def _bills(path, rows):
+    wb = Workbook(); ws = wb.active
+    ws.append(["Party's Name", "Ref. No.", "Date", "Pending Amount"])
+    for r in rows:
+        ws.append(list(r))
+    wb.save(path)
+    return path
+
+
+def test_repeated_invoice_number_same_amount_is_asked_not_skipped(tmp_path):
+    lg = _lg(tmp_path)
+    cut = date(2026, 6, 30)
+    f1 = _bills(tmp_path / "a.xlsx", [("Alpha", "INV-1", "10-Jan-2026", 500), ("Beta", "INV-1", "10-Jan-2026", 500)])
+    assert lg.import_invoices(f1, cut).added == 2          # same number, two suppliers: both real
+    again = lg.import_invoices(f1, cut)                    # the same file again: plain duplicates
+    assert again.added == 0 and len(again.skipped) == 2 and not again.repeats
+    f2 = _bills(tmp_path / "b.xlsx", [("Alpha", "INV-1", "12-Jan-2026", 500),     # same no.+amount, new date: ask
+                                      ("Alpha", "INV-1", "05-Jan-2025", 800)])    # reused no., other amount: loads
+    res = lg.import_invoices(f2, cut)
+    assert res.added == 1 and len(res.repeats) == 1
+    lg.settle_repeats(res, accepted=set())
+    assert res.added == 1 and "left out as you chose" in res.skipped[-1][1]
+    res = lg.import_invoices(f2, cut)        # this time say it is a real bill
+    assert len(res.repeats) == 1
+    lg.settle_repeats(res, accepted={0})
+    alpha = sorted(c2m(i["amount"]) for i in lg.invoices(lg.creditor_id("Alpha")))
+    assert alpha == [500, 500, 800]
+    lg.undo_import(res.import_id)            # undo removes an accepted repeat too
+    assert sorted(c2m(i["amount"]) for i in lg.invoices(lg.creditor_id("Alpha"))) == [500, 800]
+
+
+def test_old_database_keeps_allocations_through_the_upgrade(tmp_path):
+    import sqlite3
+    from core.db import connect, migrate
+    from ledger.store import MIGRATIONS
+    db = tmp_path / "old.db"
+    con = connect(db); migrate(con, MIGRATIONS[:2])
+    con.execute("INSERT INTO creditors(name,key) VALUES('A','a')")
+    con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount) VALUES(1,'X','2026-01-01',100)")
+    con.execute("INSERT INTO payments(creditor_id,pay_date,amount) VALUES(1,'2026-02-01',100)")
+    con.execute("INSERT INTO allocations(payment_id,invoice_id,amount,at) VALUES(1,1,100,'now')")
+    con.commit(); con.close()
+    lg = Ledger(db, load_map(ROOT / "config" / "column_map.json"))
+    assert lg.con.execute("SELECT COUNT(*) FROM allocations").fetchone()[0] == 1
+    assert lg.con.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert lg.con.execute("PRAGMA foreign_key_check").fetchall() == []
+    lg.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount) VALUES(1,'X','2027-01-01',100)")
+    try:
+        lg.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount) VALUES(99,'Y','2027-01-01',1)")
+        raise AssertionError("foreign keys should still be enforced")
+    except sqlite3.IntegrityError:
+        pass

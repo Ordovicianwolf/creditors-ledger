@@ -311,6 +311,8 @@ class ImportPage(ctk.CTkFrame):
                            ("duplicate payment", "Duplicate payment")):
             if why.startswith(pre) and ("already" in why or pre == "duplicate payment"):
                 return label
+        if why.startswith("invoice ") and "same number and amount" in why:
+            return "Repeated invoice number and amount: left out as you chose"
         if " to " in why and why.endswith("party left out as you chose"):
             return why.split(" to ")[0] + ": party left out as you chose"
         return why
@@ -393,7 +395,12 @@ class ImportPage(ctk.CTkFrame):
                 self.app.wait_window(d)
                 if not d.ok:
                     return
-            self._show(path, self.app.ledger.import_invoices(path, cut, scan=scan), "invoices")
+            res = self.app.ledger.import_invoices(path, cut, scan=scan)
+            if res.repeats:   # same supplier + number + amount on another date: Adam decides
+                d = RepeatsDialog(self.app, res.repeats, os.path.basename(path))
+                self.app.wait_window(d)
+                self.app.ledger.settle_repeats(res, d.accepted)
+            self._show(path, res, "invoices")
         except MappingError:
             if self._match("invoices", path):
                 self.do_invoices(path)
@@ -553,6 +560,41 @@ class PartiesDialog(_Modal):
 
     def _done(self):
         self.entry["excluded"] = sorted(n for n, v in self.vars.items() if not v.get())
+        self.destroy()
+
+
+class RepeatsDialog(_Modal):
+    """Bills whose supplier, invoice number and amount match one already loaded with another date.
+    Could be the same bill posted twice, or a supplier reusing a number. Nothing is ticked:
+    tick the ones that are real new bills. Closing the window leaves them all out."""
+
+    def __init__(self, master, repeats, filename):
+        super().__init__(master, "Repeated invoice numbers", "820x520")
+        self.accepted = set()
+        ctk.CTkLabel(self, text=f"{len(repeats)} bill(s) repeat an invoice number and amount already loaded",
+                     font=T.font(16, "bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 0))
+        ctk.CTkLabel(self, text=f"{filename}  \u00b7  Same supplier, same number, same amount, different date. "
+                     "Tick the ones that are real new bills; unticked ones are left out and listed in Rows not imported.",
+                     font=T.font(12), text_color=T.MUTED, wraplength=780, justify="left").pack(anchor="w", padx=18, pady=(2, 10))
+        bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", padx=18)
+        button(bar, "Tick all", lambda: [v.set(True) for v in self.vars], primary=False, width=90).pack(side="left")
+        button(bar, "Untick all", lambda: [v.set(False) for v in self.vars], primary=False, width=100).pack(side="left", padx=8)
+        box = ctk.CTkScrollableFrame(self, fg_color=T.NAVY_CARD, corner_radius=12)
+        box.pack(fill="both", expand=True, padx=18, pady=10)
+        self.vars = []
+        for r in repeats:
+            v = ctk.BooleanVar(value=False)
+            ctk.CTkCheckBox(box, variable=v, font=T.font(12), border_color=T.EDGE, fg_color=T.ACCENT, text_color=T.TEXT,
+                            text=f"{r['creditor']}  \u00b7  {r['inv_no']}  \u00b7  {T.money(r['amount'])}  \u00b7  "
+                                 f"this file {r['date']:%d-%b-%Y}, already loaded {r['loaded']:%d-%b-%Y}"
+                            ).pack(anchor="w", pady=3, padx=6)
+            self.vars.append(v)
+        foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=(0, 16))
+        button(foot, "Load ticked", self._go, width=130).pack(side="right")
+        button(foot, "Leave all out", self.destroy, primary=False, width=130).pack(side="right", padx=8)
+
+    def _go(self):
+        self.accepted = {i for i, v in enumerate(self.vars) if v.get()}
         self.destroy()
 
 

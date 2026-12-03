@@ -43,6 +43,23 @@ MIGRATIONS = [
     """
     ALTER TABLE imports ADD COLUMN undone_at TEXT;
     """,
+    # Invoice numbers are no longer unique per supplier: a supplier may reuse a number in a later
+    # year. Repeats are checked in import_invoices (same number + amount = asked, not skipped).
+    """
+    PRAGMA foreign_keys = OFF;
+    BEGIN;
+    CREATE TABLE invoices_new(
+        id INTEGER PRIMARY KEY,
+        creditor_id INTEGER NOT NULL REFERENCES creditors(id),
+        inv_no TEXT NOT NULL, inv_date TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount > 0),
+        kind TEXT NOT NULL DEFAULT 'opening', import_id INTEGER REFERENCES imports(id));
+    INSERT INTO invoices_new SELECT id, creditor_id, inv_no, inv_date, amount, kind, import_id FROM invoices;
+    DROP TABLE invoices;
+    ALTER TABLE invoices_new RENAME TO invoices;
+    CREATE INDEX ix_inv_no ON invoices(creditor_id, inv_no);
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+    """,
 ]
 
 AGE_BUCKETS = [(0, 30, "0-30"), (31, 60, "31-60"), (61, 90, "61-90"),
@@ -68,6 +85,8 @@ class ImportResult:
     credits: int = 0  # debit notes with no bill to match, kept as unallocated credits
     advances: int = 0  # Dr opening balances (advances paid), kept in Unallocated
     skipped: list = field(default_factory=list)  # (excel_row, reason)
+    repeats: list = field(default_factory=list)  # same supplier + invoice no. + amount, other date: user decides
+    import_id: int = None
 
     def summary(self, what):
         s = f"{self.added} {what} imported"
@@ -79,6 +98,8 @@ class ImportResult:
             s += f", {self.credits} debit notes kept as unallocated credits"
         if self.skipped:
             s += f", {len(self.skipped)} rows skipped"
+        if self.repeats:
+            s += f", {len(self.repeats)} repeated invoice numbers to check"
         return s
 
 
@@ -238,12 +259,17 @@ class Ledger:
                 if kind == "opening" and self.con.execute(
                         "SELECT 1 FROM invoices WHERE creditor_id=? AND inv_no LIKE 'OB %'", (cid,)).fetchone():
                     res.skipped.append((row, f"{name} already has a lump opening balance")); continue
-                try:
-                    self.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind,import_id)"
-                                     " VALUES(?,?,?,?,?,?)", (cid, no, d.isoformat(), m2c(amt), kind, imp))
-                    res.added += 1
-                except Exception:
-                    res.skipped.append((row, f"invoice {no} already loaded for {name}"))
+                same = self.con.execute("SELECT inv_date FROM invoices WHERE creditor_id=? AND inv_no=? AND amount=?",
+                                        (cid, no, m2c(amt))).fetchall()
+                if any(x["inv_date"] == d.isoformat() for x in same):   # this very bill again (re-import)
+                    res.skipped.append((row, f"invoice {no} already loaded for {name}")); continue
+                if same:   # same number and amount on another date: a double-post or a real repeat? ask
+                    res.repeats.append({"row": row, "creditor": name, "cid": cid, "inv_no": no, "date": d,
+                                        "amount": amt, "kind": kind, "loaded": date.fromisoformat(same[0]["inv_date"])})
+                    continue
+                self.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind,import_id)"
+                                 " VALUES(?,?,?,?,?,?)", (cid, no, d.isoformat(), m2c(amt), kind, imp))
+                res.added += 1
             # Credits, so a re-import can't count a debit note twice; knocked off the same-numbered bill.
             now = datetime.now().isoformat(timespec="seconds")
             for row, name, no, amt, d in notes:
@@ -253,8 +279,8 @@ class Ledger:
                                            " VALUES(?,?,?,?,?)", (cid, d.isoformat(), cents, f"DN {no}", imp)).lastrowid
                 except Exception:
                     res.skipped.append((row, f"debit note {no} already loaded for {name}")); continue
-                inv = self.con.execute(f"SELECT * FROM ({self._INV}) WHERE creditor_id=? AND inv_no=?",
-                                       (cid, no)).fetchone()
+                inv = self.con.execute(f"SELECT * FROM ({self._INV}) WHERE creditor_id=? AND inv_no=? "
+                                       "ORDER BY outstanding>=? DESC, inv_date", (cid, no, cents)).fetchone()
                 if inv and cents <= inv["outstanding"]:
                     self.con.execute("INSERT INTO allocations(payment_id,invoice_id,amount,at) VALUES(?,?,?,?)",
                                      (pid, inv["id"], cents, now))
@@ -262,6 +288,25 @@ class Ledger:
                 else:
                     res.credits += 1
             self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?", (res.added, len(res.skipped), imp))
+        res.import_id = imp
+        return res
+
+    def settle_repeats(self, res, accepted):
+        """After the user looked at res.repeats: load the ones in `accepted` (indexes) as part of the
+        same import (so Undo removes them too); log the rest as skipped by choice."""
+        with self.con:
+            for i, r in enumerate(res.repeats):
+                if i in accepted:
+                    self.con.execute("INSERT INTO invoices(creditor_id,inv_no,inv_date,amount,kind,import_id)"
+                                     " VALUES(?,?,?,?,?,?)", (r["cid"], r["inv_no"], r["date"].isoformat(),
+                                                              m2c(r["amount"]), r["kind"], res.import_id))
+                    res.added += 1
+                else:
+                    res.skipped.append((r["row"], f"invoice {r['inv_no']} for {r['creditor']}: same number and amount "
+                                                  f"as the one dated {r['loaded']:%d-%b-%Y}, left out as you chose"))
+            res.repeats = []
+            self.con.execute("UPDATE imports SET added=?, skipped=? WHERE id=?",
+                             (res.added, len(res.skipped), res.import_id))
         return res
 
     GROUP_SKIP_WORDS = ("patient", "salary", "salaries", "wage", "staff", "deposit")
@@ -390,6 +435,8 @@ class Ledger:
                     "SELECT inv_no FROM invoices WHERE creditor_id=? AND inv_no LIKE 'OB %' AND inv_no<>? UNION ALL "
                     "SELECT reference FROM payments WHERE creditor_id=? AND reference LIKE 'OB % advance (Dr)' "
                     "AND reference<>?", (cid, ref, cid, f"{ref} advance (Dr)")).fetchone()
+                if self.con.execute("SELECT 1 FROM invoices WHERE creditor_id=? AND inv_no=?", (cid, ref)).fetchone():
+                    res.skipped.append((row, f"opening balance for {name} already loaded")); continue
                 if other:   # a lump balance at another date: loading this too would count it twice
                     res.skipped.append((row, f"{name} already has an opening balance ({other[0][:14]}); "
                                              "undo that import first to replace it")); continue
