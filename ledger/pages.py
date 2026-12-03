@@ -132,11 +132,17 @@ class ImportPage(ctk.CTkFrame):
         r1 = ctk.CTkFrame(card, fg_color="transparent"); r1.pack(fill="x", padx=18, pady=(16, 8))
         ctk.CTkLabel(r1, text="Cut-off date", font=T.font(12, "bold"), width=110, anchor="w").pack(side="left")
         cut = app.ledger.cutoff
-        self.cut = ctk.CTkEntry(r1, width=140, height=34, placeholder_text="30-06-2026", fg_color=T.NAVY_BG,
-                                border_color=T.EDGE)
+        box = ctk.CTkFrame(r1, fg_color="transparent"); box.pack(side="left")
+        self.cut = ctk.CTkEntry(box, width=150, height=34, placeholder_text="30-06-2026", fg_color=T.NAVY_BG,
+                                border_color=T.EDGE, border_width=2)
         if cut:
             self.cut.insert(0, cut.strftime("%d-%m-%Y"))
-        self.cut.pack(side="left")
+        self.cut.pack(anchor="w")
+        self.cut_status = ctk.CTkLabel(box, text="", font=T.font(11), anchor="w", height=16, width=200)
+        self.cut_status.pack(anchor="w", pady=(2, 0))
+        self.cut.bind("<KeyRelease>", lambda e: self._cut_status())
+        self.cut.bind("<FocusOut>", lambda e: self._cut_status())
+        self._cut_status()
         button(r1, "1a.  Import outstanding invoices", self.do_invoices, width=260,
                tip="Bill by bill, with ageing.\nTally: Bills Payable as at the cut-off, or a voucher register "
                    "(e.g. Purchases) for bills after it.").pack(side="left", padx=12)
@@ -191,6 +197,26 @@ class ImportPage(ctk.CTkFrame):
                 r["_tag"] = "muted"
             r["added"] = f"{r['added'] or 0:,}"; r["skipped"] = f"{r['skipped'] or 0:,}"
         self.hist.load(rows)
+
+    def _cut_status(self):
+        """Say what date the box holds, as you type: green when it reads as a date, red when not."""
+        text = self.cut.get().strip()
+        d = parse_date(text) if text else None
+        used = self.app.ledger.cutoff
+        if not text:
+            msg, col = "Type the cut-off, e.g. 30-06-2026", T.MUTED
+        elif not d:
+            msg, col = "Not a date. Use dd-mm-yyyy", T.BAD
+        elif used and d == used:
+            msg, col = f"\u2713 {d:%d %b %Y} \u00b7 in use", T.GOOD
+        else:
+            msg, col = f"\u2713 {d:%d %b %Y} \u00b7 used on next import", T.GOOD
+        self.cut_status.configure(text=msg, text_color=col)
+        self.cut.configure(border_color=T.BAD if text and not d else (T.GOOD if d else T.EDGE))
+
+    def set_cutoff(self, d):
+        self.cut.delete(0, "end"); self.cut.insert(0, d.strftime("%d-%m-%Y"))
+        self._cut_status()
 
     def _match(self, kind, path):
         """Headers not recognised: ask which column is which, remember it, and say if the import can go on."""
@@ -327,6 +353,7 @@ class ImportPage(ctk.CTkFrame):
         self.skipped, self.skipped_file = list(res.skipped), os.path.basename(path)
         self._load_log()
         toast(self.app, res.summary(what), "warn" if res.skipped else "good")
+        self._cut_status()
         self.refresh()
 
     def do_invoices(self, path=None):
@@ -387,7 +414,7 @@ class ImportPage(ctk.CTkFrame):
                     return
                 if d.cutoff != cut:   # took the file's date as the cut-off
                     cut = d.cutoff
-                    self.cut.delete(0, "end"); self.cut.insert(0, cut.strftime("%d-%m-%Y"))
+                    self.set_cutoff(cut)
             self._show(path, self.app.ledger.import_opening_balances(path, cut, scan=scan), "opening balances")
         except MappingError:
             if self._match("balances", path):
@@ -733,9 +760,10 @@ class GroupsDialog(_Modal):
 
     def _use_date(self, asat, filename, scan):
         self.cutoff = asat
-        self.note.configure(text=f"{filename}  \u00b7  {scan['label']} as at {asat:%d-%b-%Y}  \u00b7  cut-off set to match",
-                            text_color=T.MUTED)
+        self.note.configure(text=f"{filename}  \u00b7  {scan['label']} as at {asat:%d-%b-%Y}", text_color=T.MUTED)
         self.use_btn.destroy()
+        ctk.CTkLabel(self.note.master, text=f"\u2713 Cut-off changed to {asat:%d-%b-%Y}", font=T.font(12, "bold"),
+                     text_color=T.GOOD).pack(side="right")
 
     @staticmethod
     def _amt(a):
