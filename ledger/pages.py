@@ -202,6 +202,17 @@ class ImportPage(ctk.CTkFrame):
                                                save_to=app_dir() / "config" / "column_map.json")
         return True
 
+    def _load_masters(self, path):
+        toast(self.app, "Reading the List of Accounts...", "warn", 2500); self.app.update_idletasks()
+        try:
+            m = self.app.ledger.load_tally_masters(path)
+        except Exception as e:  # noqa: BLE001  not XML, or not the masters export
+            toast(self.app, f"Could not read that as Tally's List of Accounts: {e}", "bad", 8000)
+            return False
+        toast(self.app, f"List of Accounts loaded: {len(m['ledgers']):,} ledgers in {len(m['groups']):,} groups. "
+                        "Remembered for next time.", "good", 5000)
+        return True
+
     def _templates(self):
         folder = filedialog.askdirectory(parent=self.app, title="Save the templates in which folder?",
                                          initialdir=self.app.ledger.get("last_import_dir") or None)
@@ -220,7 +231,7 @@ class ImportPage(ctk.CTkFrame):
         start = self.app.ledger.get("last_import_dir") or ""
         path = filedialog.askopenfilename(
             parent=self.app, initialdir=start if start and os.path.isdir(start) else None,
-            filetypes=[("Excel or CSV", "*.xlsx *.xls *.XLSX *.XLS *.csv *.CSV"), ("All files", "*.*")])
+            filetypes=[("Excel, CSV or Tally XML", "*.xlsx *.xls *.XLSX *.XLS *.csv *.CSV *.xml *.XML"), ("All files", "*.*")])
         if path:
             self.app.ledger.set("last_import_dir", os.path.dirname(path))
         return path
@@ -301,6 +312,10 @@ class ImportPage(ctk.CTkFrame):
         path = path or self._pick()
         if not path:
             return
+        from .tally_groups import is_tally_xml
+        if is_tally_xml(path):
+            self._load_masters(path)   # it's the List of Accounts: keep it for opening balances
+            return
         try:
             scan = self.app.ledger.scan_register(path)
             if scan:  # voucher register: ask what each voucher type is
@@ -322,8 +337,25 @@ class ImportPage(ctk.CTkFrame):
         path = path or self._pick()
         if not path:
             return
+        from .tally_groups import is_tally_xml
+        if is_tally_xml(path):   # Tally List of Accounts (XML): remember the groups, then ask for balances
+            if self._load_masters(path):
+                toast(self.app, "Now pick the balances file (Group Summary, ledger-wise is best).", "good", 5000)
+                self.do_balances()
+            return
         try:
             scan = self.app.ledger.scan_balances(path)
+            loose = scan and not scan["masters"] and (
+                any(g["bare"] for g in scan["groups"]) or
+                (len(scan["groups"]) == 1 and scan["groups"][0]["type"].startswith("Directly under")))
+            if loose and confirm(self.app, "Sort these into Tally groups?",
+                                 "This file doesn't say which group every ledger is in.\n\n"
+                                 "Load Tally's List of Accounts once (Display > List of Accounts, export as XML) "
+                                 "and the app puts each ledger in its real group, so you can untick a whole group.",
+                                 "Pick the XML"):
+                x = self._pick()
+                if x and self._load_masters(x):
+                    scan = self.app.ledger.scan_balances(path)
             if scan:  # Tally Group Summary: pick the sub-groups and parties that are creditors
                 d = GroupsDialog(self.app, scan, os.path.basename(path), cut)
                 self.app.wait_window(d)
@@ -339,6 +371,10 @@ class ImportPage(ctk.CTkFrame):
             toast(self.app, "Import the outstanding invoices first (step 1).", "bad"); return
         path = path or self._pick()
         if not path:
+            return
+        from .tally_groups import is_tally_xml
+        if is_tally_xml(path):
+            self._load_masters(path)   # it's the List of Accounts: keep it for opening balances
             return
         try:
             self._show(path, self.app.ledger.import_payments(path), "payments")
@@ -588,7 +624,17 @@ class GroupsDialog(_Modal):
         if asat and not same:
             note += f"  \u00b7  your cut-off is {cutoff:%d-%b-%Y}: change one so they match"
         ctk.CTkLabel(self, text=note, font=T.font(12), text_color=T.MUTED if same or not asat else T.WARN,
-                     wraplength=880, justify="left").pack(anchor="w", padx=18, pady=(2, 8))
+                     wraplength=880, justify="left").pack(anchor="w", padx=18, pady=(2, 0))
+        m = scan.get("masters")
+        if m:
+            extra = ""
+            if any(g["type"] == "Not in the List of Accounts" for g in scan["groups"]):
+                extra = "  \u00b7  some ledgers aren't in it: load a fresh XML if they were added in Tally since"
+            ctk.CTkLabel(self, text=f"Groups from Tally's List of Accounts ({m['file']}, loaded {m['loaded_at']}){extra}",
+                         font=T.font(11), text_color=T.WARN if extra else T.MUTED, wraplength=880,
+                         justify="left").pack(anchor="w", padx=18, pady=(0, 8))
+        else:
+            ctk.CTkFrame(self, height=6, fg_color="transparent").pack()
 
         bar = ctk.CTkFrame(self, fg_color="transparent"); bar.pack(fill="x", padx=18, pady=(0, 8))
         self.q = ctk.CTkEntry(bar, width=320, placeholder_text="Find a ledger or group", font=T.font(12))

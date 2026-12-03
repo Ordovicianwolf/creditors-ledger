@@ -119,3 +119,132 @@ def read_group_summary(path):
     if direct.parties:
         gs.groups.append(direct)
     return gs
+
+
+
+# ---------------------------------------------------------------- Tally masters (XML)
+_BAD_REFS = re.compile(r"&#(?:[0-8]|1[0-9]|2[0-9]|3[01]);")   # control characters Tally writes but XML forbids
+
+
+def is_tally_xml(path):
+    with open(path, "rb") as fh:
+        head = fh.read(400)
+    for enc in ("utf-16", "utf-8"):
+        try:
+            if "<ENVELOPE" in head.decode(enc, errors="ignore").upper():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def read_tally_masters(path):
+    """Tally 'List of Accounts' exported as XML (All Masters). Returns
+    {"company", "groups": {group: parent group}, "ledgers": {ledger: parent group}}."""
+    import xml.etree.ElementTree as ET
+    raw = open(path, "rb").read()
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8", errors="replace")
+    root = ET.fromstring(_BAD_REFS.sub("", text))
+    out = {"company": (root.findtext(".//SVCURRENTCOMPANY") or "").strip(), "groups": {}, "ledgers": {}}
+    for tag, key in (("GROUP", "groups"), ("LEDGER", "ledgers")):
+        for e in root.iter(tag):
+            if e.get("NAME"):
+                out[key][" ".join(e.get("NAME").split())] = " ".join((e.findtext("PARENT") or "").split())
+    if not out["ledgers"]:
+        raise ValueError("No ledgers in this XML. In Tally export the List of Accounts as XML (All Masters).")
+    return out
+
+
+def regroup(gs, masters):
+    """Put the parties of a balances file into Tally's real groups (from the masters XML), below
+    gs.root. Parties Tally doesn't list stay where the file had them. Groups the file only gave as
+    a total (bare) are kept, at their Tally place, so the 'not itemised' warning still shows."""
+    low = lambda s: " ".join(str(s).lower().split())   # noqa: E731
+    gparent = {low(g): p for g, p in masters["groups"].items()}
+    gname = {low(g): g for g in masters["groups"]}
+    lparent = {low(n): p for n, p in masters["ledgers"].items()}
+    root = low(gs.root)
+    if root not in gname:   # no title to go by: use the deepest group all the parties share
+        paths = []
+        for g in gs.groups:
+            for name in g.parties:
+                p, up, seen = low(lparent.get(low(name), "")), [], set()
+                while p and p not in seen:
+                    seen.add(p); up.append(p); p = low(gparent.get(p, ""))
+                if up:
+                    paths.append(up[::-1])
+        common = []
+        for level in zip(*paths) if paths else []:
+            if len(set(level)) != 1:
+                break
+            common.append(level[0])
+        root = common[-1] if common else ""
+        gs.root = gname.get(root, gs.root)
+
+    def chain(group):
+        """Group names from just below the root down to group."""
+        out, g, seen = [], low(group), set()
+        while g and g != root and g not in seen:
+            seen.add(g); out.append(gname.get(g, g)); g = low(gparent.get(g, ""))
+        return out[::-1] if g == root else None   # None: not under this root
+
+    top = {}   # name -> Group
+    direct = Group(f"Directly under {gs.root or 'the group'}")
+    leftover = Group("Not in the List of Accounts")
+
+    def node(names):
+        level, parent = top, None
+        for n in names:
+            kids = level if parent is None else {c.name: c for c in parent.children}
+            g = kids.get(n)
+            if g is None:
+                g = Group(n, indent=(parent.indent + 2) if parent else 0)
+                (top.__setitem__(n, g) if parent is None else parent.children.append(g))
+            parent = g
+        return parent
+
+    def walk(g, original):
+        for name, amt in g.parties.items():
+            p = lparent.get(low(name))
+            names = chain(p) if p else None
+            if names is None:
+                (original or leftover).parties[name] = amt
+            elif not names:
+                direct.parties[name] = amt
+            else:
+                node(names).parties[name] = amt
+        for c in g.children:
+            if c.bare:
+                names = chain(c.name)
+                if names:
+                    n = node(names); n.own = c.own
+                else:
+                    leftover.children.append(c)
+            else:
+                walk(c, None)
+
+    for g in gs.groups:
+        if g.name.startswith("Directly under"):
+            walk(g, None)
+        elif g.bare:
+            names = chain(g.name)
+            if names:
+                node(names).own = g.own
+            else:
+                leftover.children.append(g)
+        else:
+            walk(g, None)
+    groups = sorted(top.values(), key=lambda g: g.name.lower())
+
+    def tidy(g):
+        g.children.sort(key=lambda c: c.name.lower())
+        for c in g.children:
+            tidy(c)
+    for g in groups:
+        tidy(g)
+    if direct.parties:
+        groups.append(direct)
+    if leftover.parties or leftover.children:
+        groups.append(leftover)
+    gs.groups = groups
+    return gs

@@ -5,6 +5,7 @@ Balance sign: positive = we owe the creditor. Payments not yet tied to an invoic
 the Unallocated bucket (this is what Tally silently turns into 'advances').
 """
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -269,10 +270,13 @@ class Ledger:
         """Tally Group Summary (Detailed): the group tree, flattened in display order. Each entry
         knows its parent; ledgers are ticked from last time (or on, unless the group name looks
         like patients/salaries/deposits). None for a plain two-column list, which imports as-is."""
-        from .tally_groups import read_group_summary
+        from .tally_groups import read_group_summary, regroup
         gs = read_group_summary(path)
         if gs is None:
             return None
+        masters = self.tally_masters()
+        if masters:   # sort the parties into Tally's real groups
+            regroup(gs, masters)
         saved = json.loads(self.get("group_choices", "{}"))
         entries = []
 
@@ -297,7 +301,23 @@ class Ledger:
 
         for g in gs.groups:
             walk(g, None, g.name)
-        return {"label": gs.label, "as_at": gs.as_at, "root": gs.root, "groups": entries}
+        return {"label": gs.label, "as_at": gs.as_at, "root": gs.root, "groups": entries,
+                "masters": {k: masters[k] for k in ("company", "loaded_at", "file")} if masters else None}
+
+    # ---------- Tally masters (List of Accounts as XML) ----------
+    def load_tally_masters(self, path):
+        """Remember which group every Tally ledger and group sits in. Loaded once per company;
+        load again after new ledgers or groups are added in Tally."""
+        from .tally_groups import read_tally_masters
+        m = read_tally_masters(path)
+        m["loaded_at"] = datetime.now().strftime("%d-%b-%Y")
+        m["file"] = os.path.basename(str(path))
+        self.set("tally_masters", json.dumps(m))
+        return m
+
+    def tally_masters(self):
+        raw = self.get("tally_masters", "")
+        return json.loads(raw) if raw else None
 
     @staticmethod
     def _under(groups, j, i):

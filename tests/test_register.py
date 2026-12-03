@@ -210,3 +210,57 @@ def test_group_tree_nested_groups(tmp_path):
     again["groups"][0]["on"] = False                         # whole branch out
     res = lg.import_opening_balances(f, date(2025, 12, 31), scan=again)
     assert any("Other Payables: group left out" in w and "3 parties" in w for _, w in res.skipped)
+
+
+MASTERS_XML = """<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA>
+<REQUESTDESC><STATICVARIABLES><SVCURRENTCOMPANY>Demo Hospital Ltd</SVCURRENTCOMPANY></STATICVARIABLES></REQUESTDESC>
+<REQUESTDATA><TALLYMESSAGE>
+<GROUP NAME="SUNDRY CREDITORS"><PARENT>Current Liabilities</PARENT></GROUP>
+<GROUP NAME="Trade Creditors"><PARENT>SUNDRY CREDITORS</PARENT></GROUP>
+<GROUP NAME="Credit Limit 90 Days"><PARENT>Trade Creditors</PARENT></GROUP>
+<GROUP NAME="IP PATIENTS"><PARENT>SUNDRY CREDITORS</PARENT></GROUP>
+<GROUP NAME="Other Creditors"><PARENT>SUNDRY CREDITORS</PARENT></GROUP>
+<GROUP NAME="PAYABLE SALARY &amp; WAGES"><PARENT>Other Creditors</PARENT></GROUP>
+<LEDGER NAME="Alpha Pharma Ltd"><PARENT>Credit Limit 90 Days</PARENT><X>&#4;</X></LEDGER>
+<LEDGER NAME="Beta Labs"><PARENT>Trade Creditors</PARENT></LEDGER>
+<LEDGER NAME="John Patient"><PARENT>IP PATIENTS</PARENT></LEDGER>
+<LEDGER NAME="Bills Payable"><PARENT>PAYABLE SALARY &amp; WAGES</PARENT></LEDGER>
+<LEDGER NAME="Locus Attorneys"><PARENT>Other Creditors</PARENT></LEDGER>
+<LEDGER NAME="Internet Charges Payable A/c"><PARENT>SUNDRY CREDITORS</PARENT></LEDGER>
+</TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"""
+
+
+def test_ledgerwise_balances_sorted_by_tally_masters(tmp_path):
+    """Alt+F5 ledger-wise file has no group rows; the List of Accounts XML puts every ledger in its
+    real group, nested, so whole groups can be left out."""
+    from openpyxl import Workbook as WB
+    x = tmp_path / "Master.xml"; x.write_text(MASTERS_XML, encoding="utf-16")
+    wb = WB(); ws = wb.active
+    ws.append(["", "SUNDRY CREDITORS"]); ws.append(["Particulars", "1-Jan-2025 to 31-Dec-2025"])
+    ws.append(["", "Closing Balance"]); ws.append(["", "Debit", "Credit"])
+    for name, dr, cr in (("Alpha Pharma Ltd", None, 1000), ("Beta Labs", 200, None), ("John Patient", None, 300),
+                         ("Bills Payable", None, 500), ("Locus Attorneys", None, 400),
+                         ("Internet Charges Payable A/c", None, 50), ("New Supplier Ltd", None, 70)):
+        ws.append([name, dr, cr])
+    f = tmp_path / "lw.xlsx"; wb.save(f)
+    lg = Ledger(tmp_path / "t.db", load_map(ROOT / "config" / "column_map.json"))
+    flat = lg.scan_balances(f)
+    assert [g["type"] for g in flat["groups"]] == ["Directly under SUNDRY CREDITORS"] and not flat["masters"]
+    from ledger.tally_groups import is_tally_xml
+    assert is_tally_xml(x) and not is_tally_xml(f)
+    lg.load_tally_masters(x)
+    scan = lg.scan_balances(f)
+    tree = [(g["path"], sorted(g["parties"])) for g in scan["groups"]]
+    assert tree == [("IP PATIENTS", ["John Patient"]),
+                    ("Other Creditors", ["Locus Attorneys"]),
+                    ("Other Creditors > PAYABLE SALARY & WAGES", ["Bills Payable"]),
+                    ("Trade Creditors", ["Beta Labs"]),
+                    ("Trade Creditors > Credit Limit 90 Days", ["Alpha Pharma Ltd"]),
+                    ("Directly under SUNDRY CREDITORS", ["Internet Charges Payable A/c"]),
+                    ("Not in the List of Accounts", ["New Supplier Ltd"])]
+    g = {e["path"]: e for e in scan["groups"]}
+    assert not g["IP PATIENTS"]["on"] and not g["Other Creditors > PAYABLE SALARY & WAGES"]["on"]
+    assert g["Trade Creditors"]["amount"] == 800 and scan["masters"]["company"] == "Demo Hospital Ltd"
+    lg.import_opening_balances(f, date(2025, 12, 31), scan=scan)
+    assert {c["name"] for c in lg.summary()} == {"Alpha Pharma Ltd", "Beta Labs", "Locus Attorneys",
+                                                  "Internet Charges Payable A/c", "New Supplier Ltd"}
