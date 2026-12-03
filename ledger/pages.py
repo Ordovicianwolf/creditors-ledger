@@ -95,8 +95,10 @@ class Overview(ctk.CTkFrame):
             for f in ("invoices_due", "unallocated", "balance"):
                 r[f] = c2m(r[f])
         self.rows = rows
-        self.table.load(rows)
-        tot = lambda f: sum(r[f] for r in rows)  # noqa: E731
+        tot = lambda f: round(sum(r[f] for r in rows), 2)  # noqa: E731
+        footer = [{"name": "TOTAL", "_tag": "bold", "open_count": sum(r["open_count"] for r in rows),
+                   **{f: tot(f) for f in ("invoices_due", "unallocated", "balance")}}] if rows else []
+        self.table.load(rows, footer=footer)
         self.k[0].set(T.money(tot("invoices_due")))
         self.k[1].set(T.money(tot("unallocated")))
         self.k[2].set(T.money(tot("balance")))
@@ -115,7 +117,7 @@ class Overview(ctk.CTkFrame):
             self.app.show("Statement")
 
     def export(self):
-        df = pd.DataFrame([{c[1]: r[c[0]] for c in self.COLS} for r in self.rows])
+        df = pd.DataFrame([{c[1]: r[c[0]] for c in self.COLS} for r in self.table.rows()])
         _export(self.app, f"Creditors_summary_{date.today():%Y-%m-%d}.xlsx", {"Summary": df},
                 f"Creditors summary as at {date.today():%d-%b-%Y}")
 
@@ -195,7 +197,7 @@ class ImportPage(ctk.CTkFrame):
             if r.get("undone_at"):
                 r["filename"] += f"  ·  UNDONE {r['undone_at'][:16].replace('T', ' ')}"
                 r["_tag"] = "muted"
-            r["added"] = f"{r['added'] or 0:,}"; r["skipped"] = f"{r['skipped'] or 0:,}"
+            r["added"], r["skipped"] = r["added"] or 0, r["skipped"] or 0   # ints: sort as numbers
         self.hist.load(rows)
 
     def _cut_status(self):
@@ -217,6 +219,20 @@ class ImportPage(ctk.CTkFrame):
     def set_cutoff(self, d):
         self.cut.delete(0, "end"); self.cut.insert(0, d.strftime("%d-%m-%Y"))
         self._cut_status()
+
+    def _cut_ok(self, cut):
+        """Changing the cut-off after data is in moves the line between opening and later items
+        for everything already loaded, so say so and ask once."""
+        used = self.app.ledger.cutoff
+        has_data = self.app.ledger.con.execute(
+            "SELECT EXISTS(SELECT 1 FROM invoices) OR EXISTS(SELECT 1 FROM payments)").fetchone()[0]
+        if not used or cut == used or not has_data:
+            return True
+        return confirm(self.app, "Change the cut-off date?",
+                       f"The data already loaded uses {used:%d-%b-%Y}. This import would change it to {cut:%d-%b-%Y}.\n\n"
+                       "Payments on or before the new date will be refused as already in opening balances. "
+                       "If the old date was a typo, Cancel and put it back.",
+                       f"Use {cut:%d-%b-%Y}", danger=False)
 
     def _match(self, kind, path):
         """Headers not recognised: ask which column is which, remember it, and say if the import can go on."""
@@ -360,6 +376,8 @@ class ImportPage(ctk.CTkFrame):
         cut = parse_date(self.cut.get())
         if not cut:
             toast(self.app, "Enter the cut-off date first, e.g. 30-06-2026.", "bad"); return
+        if path is None and not self._cut_ok(cut):
+            return
         path = path or self._pick()
         if not path:
             return
@@ -415,6 +433,8 @@ class ImportPage(ctk.CTkFrame):
                 if d.cutoff != cut:   # took the file's date as the cut-off
                     cut = d.cutoff
                     self.set_cutoff(cut)
+            if not self._cut_ok(cut):
+                return
             self._show(path, self.app.ledger.import_opening_balances(path, cut, scan=scan), "opening balances")
         except MappingError:
             if self._match("balances", path):
@@ -422,7 +442,7 @@ class ImportPage(ctk.CTkFrame):
 
     def do_payments(self, path=None):
         if not self.app.ledger.cutoff:
-            toast(self.app, "Import the outstanding invoices first (step 1).", "bad"); return
+            toast(self.app, "Do step 1 first (invoices or opening balances), so the cut-off is set.", "bad"); return
         path = path or self._pick()
         if not path:
             return
@@ -957,6 +977,8 @@ class Allocate(ctk.CTkFrame):
             return
         try:
             amt = float(val.replace(",", "")) if val.strip() else default
+            if amt <= 0:
+                return toast(self.app, "Enter an amount above zero.", "bad")
             self.app.ledger.allocate(self.pid, [(inv["id"], m2c(amt))])
             self._after(f"Allocated {T.money(amt)} to {inv['inv_no']}.")
         except ValueError as e:
@@ -1010,7 +1032,7 @@ class Statement(ctk.CTkFrame):
 
     def export(self):
         name = self.cvar.get()
-        df = pd.DataFrame([{c[1]: ln[c[0]] for c in self.COLS} for ln in getattr(self, "lines", [])])
+        df = pd.DataFrame([{c[1]: ln[c[0]] for c in self.COLS} for ln in self.table.rows()])
         safe = "".join(ch for ch in name if ch.isalnum() or ch in " -_").strip()
         _export(self.app, f"Statement_{safe}_{date.today():%Y-%m-%d}.xlsx", {"Statement": df},
                 f"Statement: {name} (as at {date.today():%d-%b-%Y})")
@@ -1047,12 +1069,12 @@ class Ageing(ctk.CTkFrame):
             for k in keys:
                 r[k] = c2m(r[k]) if r[k] or k == "net" else None  # blank, not 0.00: easier to scan
             r["_tag"] = "warn" if r["net"] < 0 else None
-        total = {"creditor": "TOTAL", "_tag": "bold", **{k: round(sum(r[k] or 0 for r in rows), 2) for k in keys}}
-        self.rows = rows + ([total] if rows else [])
-        self.table.load(self.rows)
+        total = {"creditor": "TOTAL", "_tag": "bold", **{k: float(round(sum(r[k] or 0 for r in rows), 2)) for k in keys}}
+        self.rows = rows
+        self.table.load(rows, footer=[total] if rows else [])   # total stays at the bottom whatever the sort
         self.d = d
 
     def export(self):
-        df = pd.DataFrame([{c[1]: r[c[0]] for c in self.cols} for r in getattr(self, "rows", [])])
+        df = pd.DataFrame([{c[1]: r[c[0]] for c in self.cols} for r in self.table.rows()])
         _export(self.app, f"Creditors_ageing_{self.d:%Y-%m-%d}.xlsx", {"Ageing": df},
                 f"Creditors age analysis as at {self.d:%d-%b-%Y}")

@@ -1,4 +1,5 @@
 """Reusable UI pieces in the navy theme."""
+from datetime import datetime
 import tkinter as tk
 from tkinter import ttk
 
@@ -64,19 +65,22 @@ class DataTable(ctk.CTkFrame):
             self.tree.tag_configure(tag, foreground=colour)
         self.tree.tag_configure("bold", font=tkfont(self, 14, "bold"))
         self.tree.tag_configure("alt", background="#17305b")
-        self._rows, self._sort_desc = [], {}
+        self._rows, self._footer, self._sort_desc = [], [], {}
         self.empty = ctk.CTkLabel(self, text=empty, text_color=T.MUTED, font=T.font(12), fg_color=T.NAVY_CARD)
         if on_select:
             self.tree.bind("<<TreeviewSelect>>", lambda e: on_select(self.selected()))
 
-    def load(self, rows):
-        self._rows = rows
+    def load(self, rows, footer=None):
+        """rows sort when a heading is clicked; footer rows (totals) always stay at the bottom."""
+        self._rows = list(rows)
+        if footer is not None:
+            self._footer = list(footer)
         self.tree.delete(*self.tree.get_children())
-        for i, r in enumerate(rows):
+        for i, r in enumerate(self._rows + self._footer):
             vals = [self._fmt(r.get(c[0]), c[3]) for c in self.columns]
             tags = [t for t in (r.get("_tag"),) if t] + (["alt"] if i % 2 else [])
             self.tree.insert("", "end", iid=str(i), values=vals, tags=tags)
-        if rows:
+        if self._rows:
             self.empty.place_forget()
         else:
             self.empty.place(relx=0.5, rely=0.55, anchor="center")
@@ -92,7 +96,7 @@ class DataTable(ctk.CTkFrame):
         for i, (key, title, _, anchor) in enumerate(self.columns):
             if anchor != "e":
                 continue
-            vals = {self._fmt(r.get(key), anchor) for r in self._rows}
+            vals = {self._fmt(r.get(key), anchor) for r in self._rows + self._footer}
             self._need[key] = max([head.measure(title) + int(14 * ui_scale(self))]   # heading has its own padding
                                   + [body.measure(v) for v in vals]) + pad
 
@@ -112,8 +116,8 @@ class DataTable(ctk.CTkFrame):
             self.tree.column(key, width=w)
         for key, _, width, _ in texts:
             share = int(width * k) * left // base
-            self.tree.column(key, width=max(int(100 * k), share))
-        if left < int(100 * k) * len(texts):   # still too wide: make room by narrowing the menu, once
+            self.tree.column(key, width=max(int(160 * k), share))
+        if left < int(160 * k) * len(texts):   # still too wide: make room by narrowing the menu, once
             shell = self.winfo_toplevel()
             if getattr(shell, "auto_collapse", False) and not shell.collapsed:
                 shell.auto_collapse = False
@@ -128,13 +132,30 @@ class DataTable(ctk.CTkFrame):
         return "" if v is None else str(v)
 
     def selected(self):
-        return [self._rows[int(i)] for i in self.tree.selection()]
+        """Selected data rows (a total row is never returned)."""
+        return [self._rows[int(i)] for i in self.tree.selection() if int(i) < len(self._rows)]
+
+    def rows(self):
+        """What the table shows, in its current order, totals last (for Excel export)."""
+        return self._rows + self._footer
+
+    @staticmethod
+    def _sort_key(v):
+        if isinstance(v, str):
+            try:   # dates shown as 05-Mar-2026 sort as dates, not alphabetically
+                return (0, datetime.strptime(v.strip(), "%d-%b-%Y").toordinal(), "")
+            except ValueError:
+                return (1, 0, v.lower())
+        return (0, v, "")
 
     def _sort(self, key):
-        desc = not self._sort_desc.get(key, False)
+        # first click: names and dates A-Z / oldest first, amounts largest first; next click flips it
+        numeric = any(c[0] == key and c[3] == "e" for c in self.columns)
+        desc = not self._sort_desc[key] if key in self._sort_desc else numeric
         self._sort_desc[key] = desc
-        keyed = sorted(self._rows, key=lambda r: (r.get(key) is None, r.get(key) if not isinstance(r.get(key), str) else r.get(key).lower()), reverse=desc)
-        self.load(keyed)
+        filled = [r for r in self._rows if r.get(key) not in (None, "")]
+        blank = [r for r in self._rows if r.get(key) in (None, "")]   # blanks stay last either way
+        self.load(sorted(filled, key=lambda r: self._sort_key(r.get(key)), reverse=desc) + blank)
 
 
 class Card(ctk.CTkFrame):

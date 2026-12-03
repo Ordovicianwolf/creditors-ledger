@@ -385,7 +385,14 @@ class Ledger:
                     continue  # nil balance: nothing to carry
                 cid = self.creditor_id(name)
                 has_bills = self.con.execute("SELECT COUNT(*) FROM invoices WHERE creditor_id=? AND kind='opening' "
-                                             "AND inv_no<>?", (cid, ref)).fetchone()[0]
+                                             "AND inv_no NOT LIKE 'OB %'", (cid,)).fetchone()[0]
+                other = self.con.execute(
+                    "SELECT inv_no FROM invoices WHERE creditor_id=? AND inv_no LIKE 'OB %' AND inv_no<>? UNION ALL "
+                    "SELECT reference FROM payments WHERE creditor_id=? AND reference LIKE 'OB % advance (Dr)' "
+                    "AND reference<>?", (cid, ref, cid, f"{ref} advance (Dr)")).fetchone()
+                if other:   # a lump balance at another date: loading this too would count it twice
+                    res.skipped.append((row, f"{name} already has an opening balance ({other[0][:14]}); "
+                                             "undo that import first to replace it")); continue
                 if has_bills:
                     res.skipped.append((row, f"{name} already has bill-wise opening invoices")); continue
                 try:
@@ -601,8 +608,10 @@ class Ledger:
                                         WHERE a.invoice_id=i.id AND p.pay_date<=?),0) AS due
             FROM invoices i WHERE i.inv_date<=?""", (asat, asat)).fetchall()
         unal = dict(self.con.execute("""
-            SELECT p.creditor_id, SUM(p.amount - COALESCE((SELECT SUM(a.amount) FROM allocations a WHERE a.payment_id=p.id),0))
-            FROM payments p WHERE p.pay_date<=? GROUP BY p.creditor_id""", (asat,)).fetchall())
+            SELECT p.creditor_id, SUM(p.amount - COALESCE((SELECT SUM(a.amount) FROM allocations a JOIN invoices i ON i.id=a.invoice_id
+                                                           WHERE a.payment_id=p.id AND i.inv_date<=?),0))
+            FROM payments p WHERE p.pay_date<=? GROUP BY p.creditor_id""", (asat, asat)).fetchall())
+        # A payment used later on a bill dated after as_at was still unallocated (an advance) on as_at.
         names = {c["id"]: c["name"] for c in self.creditors()}
         rows = {cid: {"creditor": n, **{b[2]: 0 for b in AGE_BUCKETS}} for cid, n in names.items()}
         for cid, d, due in inv:
