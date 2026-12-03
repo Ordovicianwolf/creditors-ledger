@@ -11,7 +11,7 @@ import pandas as pd
 from core import theme as T
 from core.excel_io import MappingError, export, guess_header, load_map, parse_date, remember_headers
 from core.paths import app_dir, config_file
-from core.widgets import Card, DataTable, Kpi, button, page_header, toast
+from core.widgets import Card, DataTable, Kpi, button, page_header, tkfont, toast
 
 from .store import AGE_BUCKETS, Ledger, c2m, m2c
 
@@ -385,6 +385,9 @@ class ImportPage(ctk.CTkFrame):
                 self.app.wait_window(d)
                 if not d.ok:
                     return
+                if d.cutoff != cut:   # took the file's date as the cut-off
+                    cut = d.cutoff
+                    self.cut.delete(0, "end"); self.cut.insert(0, cut.strftime("%d-%m-%Y"))
             self._show(path, self.app.ledger.import_opening_balances(path, cut, scan=scan), "opening balances")
         except MappingError:
             if self._match("balances", path):
@@ -647,10 +650,18 @@ class GroupsDialog(_Modal):
         asat = scan["as_at"]
         same = asat == cutoff
         note = (f"{filename}  \u00b7  {scan['label']} as at {asat:%d-%b-%Y}" if asat else f"{filename}  \u00b7  {scan['label']}")
+        self.cutoff = cutoff
         if asat and not same:
-            note += f"  \u00b7  your cut-off is {cutoff:%d-%b-%Y}: change one so they match"
-        ctk.CTkLabel(self, text=note, font=T.font(12), text_color=T.MUTED if same or not asat else T.WARN,
-                     wraplength=880, justify="left").pack(anchor="w", padx=18, pady=(2, 0))
+            note += f"  \u00b7  your cut-off is {cutoff:%d-%b-%Y}"
+        row = ctk.CTkFrame(self, fg_color="transparent"); row.pack(fill="x", padx=18, pady=(2, 0))
+        self.note = ctk.CTkLabel(row, text=note, font=T.font(12), text_color=T.MUTED if same or not asat else T.WARN,
+                                 wraplength=640, justify="left")
+        self.note.pack(side="left")
+        if asat and not same:
+            self.use_btn = button(row, f"Use {asat:%d-%b-%Y} as cut-off", lambda: self._use_date(asat, filename, scan),
+                                  primary=False, width=200,
+                                  tip="These balances are at this date, so they are the opening position on it.")
+            self.use_btn.pack(side="right")
         m = scan.get("masters")
         if m:
             extra = ""
@@ -681,7 +692,7 @@ class GroupsDialog(_Modal):
         self.tree.column("#0", width=int(520 * k), stretch=True)
         self.tree.column("n", width=int(110 * k), anchor="e", stretch=False)
         self.tree.column("amt", width=int(190 * k), anchor="e", stretch=False)
-        self.tree.tag_configure("grp", font=(T.FONT, 10, "bold"))
+        self.tree.tag_configure("grp", font=tkfont(self, 14, "bold"))
         self.tree.tag_configure("bare", foreground=T.WARN)
         self.tree.tag_configure("off", foreground=T.MUTED)
         sb = ctk.CTkScrollbar(box, command=self.tree.yview, button_color=T.EDGE, button_hover_color=T.ACCENT)
@@ -719,6 +730,12 @@ class GroupsDialog(_Modal):
         button(foot, "Import", self._go, width=120).pack(side="right")
         button(foot, "Cancel", self.destroy, primary=False, width=100).pack(side="right", padx=8)
         self._paint()
+
+    def _use_date(self, asat, filename, scan):
+        self.cutoff = asat
+        self.note.configure(text=f"{filename}  \u00b7  {scan['label']} as at {asat:%d-%b-%Y}  \u00b7  cut-off set to match",
+                            text_color=T.MUTED)
+        self.use_btn.destroy()
 
     @staticmethod
     def _amt(a):

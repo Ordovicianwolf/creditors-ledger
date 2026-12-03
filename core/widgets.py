@@ -16,14 +16,20 @@ def ui_scale(widget) -> float:
         return 1.0
 
 
+def tkfont(root, size=13, weight="normal"):
+    """Font for plain tk/ttk widgets in pixels, scaled like CTk's own. Point sizes don't follow
+    CTk's DPI scaling on Windows, which left table text tiny on a 200% screen (Surface)."""
+    return (T.FONT, -int(round(size * ui_scale(root))), weight)
+
+
 def style_treeview(root):
     k = ui_scale(root)
     s = ttk.Style(root)
     s.theme_use("clam")
     s.configure("Navy.Treeview", background=T.NAVY_CARD, fieldbackground=T.NAVY_CARD,
-                foreground=T.TEXT, rowheight=int(32 * k), borderwidth=0, font=(T.FONT, 10))
+                foreground=T.TEXT, rowheight=int(34 * k), borderwidth=0, font=tkfont(root, 14))
     s.configure("Navy.Treeview.Heading", background=T.NAVY_SIDE, foreground=T.MUTED,
-                relief="flat", font=(T.FONT, 10, "bold"), padding=(int(10 * k), int(8 * k)))
+                relief="flat", font=tkfont(root, 13, "bold"), padding=(int(10 * k), int(8 * k)))
     s.map("Navy.Treeview.Heading", background=[("active", T.NAVY_CARD_2)])
     s.map("Navy.Treeview", background=[("selected", T.ACCENT)], foreground=[("selected", "#ffffff")])
     s.layout("Navy.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
@@ -54,7 +60,7 @@ class DataTable(ctk.CTkFrame):
         xb.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
         for tag, colour in (("good", T.GOOD), ("warn", T.WARN), ("bad", T.BAD), ("muted", T.MUTED)):
             self.tree.tag_configure(tag, foreground=colour)
-        self.tree.tag_configure("bold", font=(T.FONT, 10, "bold"))
+        self.tree.tag_configure("bold", font=tkfont(self, 14, "bold"))
         self.tree.tag_configure("alt", background="#17305b")
         self._rows, self._sort_desc = [], {}
         self.empty = ctk.CTkLabel(self, text=empty, text_color=T.MUTED, font=T.font(12), fg_color=T.NAVY_CARD)
@@ -160,7 +166,7 @@ class Tooltip:
         tw.wm_overrideredirect(True)
         tw.wm_geometry(f"+{x}+{y}")
         tw.configure(bg=T.EDGE)
-        tk.Label(tw, text=self.text, justify="left", bg=T.NAVY_CARD_2, fg=T.TEXT, font=(T.FONT, 10),
+        tk.Label(tw, text=self.text, justify="left", bg=T.NAVY_CARD_2, fg=T.TEXT, font=tkfont(self.widget, 13),
                  wraplength=int(360 * ui_scale(self.widget)), padx=10, pady=6).pack(padx=1, pady=1)
 
     def _hide(self, _e=None):
