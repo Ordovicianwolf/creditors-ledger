@@ -33,6 +33,7 @@ def main():
     app.add_page("Statement", "☰", pages.Statement)
     app.add_page("Age analysis", "◔", pages.Ageing)
     app.footer.configure(text=f"Data: {data}")
+    app.load_prefs(data / "ui.json")
     app.show("Overview" if app.ledger.cutoff else "Import")
     app.after(0, lambda: _maximise(app))
     app.mainloop()
