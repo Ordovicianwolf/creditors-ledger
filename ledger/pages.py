@@ -203,15 +203,39 @@ class ImportPage(ctk.CTkFrame):
         return True
 
     def _load_masters(self, path):
-        toast(self.app, "Reading the List of Accounts...", "warn", 2500); self.app.update_idletasks()
+        """Read Tally's List of Accounts (XML). A small window says so while it reads (a few seconds),
+        then one message that stays until it's answered says what was loaded and what comes next."""
+        busy = _Modal(self.app, "Reading", "420x130")
+        ctk.CTkLabel(busy, text="Reading Tally's List of Accounts...\nThis takes a few seconds.",
+                     font=T.font(13), text_color=T.TEXT, justify="left").pack(padx=20, pady=30, anchor="w")
+        busy.configure(cursor="watch"); self.app.configure(cursor="watch")
+        self.app.update()
         try:
             m = self.app.ledger.load_tally_masters(path)
         except Exception as e:  # noqa: BLE001  not XML, or not the masters export
-            toast(self.app, f"Could not read that as Tally's List of Accounts: {e}", "bad", 8000)
+            m = None
+            err = str(e)
+        finally:
+            self.app.configure(cursor=""); busy.destroy()
+        if m is None:
+            confirm(self.app, "That isn't the List of Accounts",
+                    f"{os.path.basename(path)} couldn't be read as Tally's List of Accounts.\n\n{err}\n\n"
+                    "In Tally: Display > List of Accounts, export (Alt+E) with format XML.",
+                    "OK", danger=False, cancel_text="Close")
             return False
-        toast(self.app, f"List of Accounts loaded: {len(m['ledgers']):,} ledgers in {len(m['groups']):,} groups. "
-                        "Remembered for next time.", "good", 5000)
         return True
+
+    def _masters_loaded(self):
+        """After the XML: say what was loaded and offer the next step. True = pick the balances file now."""
+        m = self.app.ledger.tally_masters()
+        return confirm(
+            self.app, "List of Accounts loaded",
+            f"{len(m['ledgers']):,} ledgers in {len(m['groups']):,} groups"
+            + (f" from {m['company']}" if m.get("company") else "") + ".\n"
+            "Saved, so you only load it again after adding ledgers or groups in Tally.\n\n"
+            "Next: pick the balances file. In Tally that is Group Summary of Sundry Creditors, "
+            "ledger-wise (Alt+F5), exported to Excel.",
+            "Pick balances file", danger=False, cancel_text="Later")
 
     def _templates(self):
         folder = filedialog.askdirectory(parent=self.app, title="Save the templates in which folder?",
@@ -313,8 +337,9 @@ class ImportPage(ctk.CTkFrame):
         if not path:
             return
         from .tally_groups import is_tally_xml
-        if is_tally_xml(path):
-            self._load_masters(path)   # it's the List of Accounts: keep it for opening balances
+        if is_tally_xml(path):   # it's the List of Accounts: keep it for opening balances
+            if self._load_masters(path) and self._masters_loaded():
+                self.do_balances()
             return
         try:
             scan = self.app.ledger.scan_register(path)
@@ -339,8 +364,7 @@ class ImportPage(ctk.CTkFrame):
             return
         from .tally_groups import is_tally_xml
         if is_tally_xml(path):   # Tally List of Accounts (XML): remember the groups, then ask for balances
-            if self._load_masters(path):
-                toast(self.app, "Now pick the balances file (Group Summary, ledger-wise is best).", "good", 5000)
+            if self._load_masters(path) and self._masters_loaded():
                 self.do_balances()
             return
         try:
@@ -352,7 +376,7 @@ class ImportPage(ctk.CTkFrame):
                                  "This file doesn't say which group every ledger is in.\n\n"
                                  "Load Tally's List of Accounts once (Display > List of Accounts, export as XML) "
                                  "and the app puts each ledger in its real group, so you can untick a whole group.",
-                                 "Pick the XML"):
+                                 "Pick the XML", danger=False, cancel_text="Skip"):
                 x = self._pick()
                 if x and self._load_masters(x):
                     scan = self.app.ledger.scan_balances(path)
@@ -373,8 +397,9 @@ class ImportPage(ctk.CTkFrame):
         if not path:
             return
         from .tally_groups import is_tally_xml
-        if is_tally_xml(path):
-            self._load_masters(path)   # it's the List of Accounts: keep it for opening balances
+        if is_tally_xml(path):   # it's the List of Accounts: keep it for opening balances
+            if self._load_masters(path) and self._masters_loaded():
+                self.do_balances()
             return
         try:
             self._show(path, self.app.ledger.import_payments(path), "payments")
@@ -408,23 +433,24 @@ class _Modal(ctk.CTkToplevel):
 
 
 class _Confirm(_Modal):
-    def __init__(self, master, title, text, ok_text):
-        super().__init__(master, title, "520x300")
+    def __init__(self, master, title, text, ok_text, danger=True, cancel_text="Cancel"):
+        super().__init__(master, title, "560x320")
         self.ok = False
         ctk.CTkLabel(self, text=title, font=T.font(16, "bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(16, 6))
-        ctk.CTkLabel(self, text=text, font=T.font(12), text_color=T.TEXT, wraplength=480,
-                     justify="left").pack(anchor="w", padx=18, fill="both", expand=True)
+        ctk.CTkLabel(self, text=text, font=T.font(13), text_color=T.TEXT, wraplength=520,
+                     justify="left", anchor="nw").pack(anchor="w", padx=18, pady=(4, 0), fill="both", expand=True)
         foot = ctk.CTkFrame(self, fg_color="transparent"); foot.pack(fill="x", padx=18, pady=14)
-        button(foot, ok_text, self._yes, width=140, fg_color=T.BAD, hover_color="#dc2626").pack(side="right")
-        button(foot, "Cancel", self.destroy, primary=False, width=100).pack(side="right", padx=8)
+        colours = dict(fg_color=T.BAD, hover_color="#dc2626") if danger else {}
+        button(foot, ok_text, self._yes, width=180, **colours).pack(side="right")
+        button(foot, cancel_text, self.destroy, primary=False, width=100).pack(side="right", padx=8)
 
     def _yes(self):
         self.ok = True
         self.destroy()
 
 
-def confirm(master, title, text, ok_text="OK"):
-    d = _Confirm(master, title, text, ok_text)
+def confirm(master, title, text, ok_text="OK", danger=True, cancel_text="Cancel"):
+    d = _Confirm(master, title, text, ok_text, danger, cancel_text)
     master.wait_window(d)
     return d.ok
 
