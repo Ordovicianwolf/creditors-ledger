@@ -7,6 +7,8 @@ if not exist ".venv\Scripts\python.exe" (echo [STOP] Run run.bat once first. & p
   --name CreditorsLedger ^
   --collect-data customtkinter ^
   --add-data "config;config" ^
+  --add-data "assets;assets" ^
+  --icon "assets\app.ico" ^
   app.py || (echo [STOP] Build failed, see messages above. & pause & exit /b 1)
 rem Ship an editable copy of the column map next to the exe (the exe prefers it over its built-in one)
 if not exist "dist\config" mkdir "dist\config"
