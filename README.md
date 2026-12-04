@@ -127,4 +127,4 @@ Built with [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter), pand
 
 ## Licence
 
-[MIT](LICENSE). Free to use, change and share. Made in Tanzania by [ASK Accounting](https://askaccounting.co.tz).
+[MIT](LICENSE). Free to use, change and share. Made in Tanzania by [Adam Kamulika](https://github.com/Ordovicianwolf).
